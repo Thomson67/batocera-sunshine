@@ -32,7 +32,8 @@ import tempfile
 
 url = "https://codeload.github.com/Thomson67/batocera-sunshine/tar.gz/refs/heads/main"
 files = ("manager.py", "assets.py", "worker.sh", "SUNSHINE", "sunshine.conf.example", "install.sh",
-         "tools/headless_x11.py", "tools/drm_outputs.py", "tools/fallback_edid.py", "tools/local_pads.py")
+         "tools/headless_x11.py", "tools/drm_outputs.py", "tools/fallback_edid.py", "tools/local_pads.py",
+         "tools/x11_screenshot.py")
 args = sys.argv[1:]
 action = "install"
 if args and args[0] in ("--update", "--auto-update", "--check"):

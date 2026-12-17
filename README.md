@@ -1,4 +1,4 @@
-# Batocera Sunshine · 4.4.0
+# Batocera Sunshine · 4.4.1
 
 [English quick start](#english-quick-start)
 
@@ -52,6 +52,14 @@ Si la simulation est indisponible, le service tente d’agrandir un bureau de 32
 
 **Wayland** — Le service réserve **Ctrl + Alt + F11** et **Ctrl + Alt + F12** pour créer et retirer la sortie virtuelle. Un conflit de raccourcis dans labwc bloque l’ajout. Le service sauvegarde `rc.xml` avant modification.
 
+## Captures d’écran
+
+Utilise `batocera-screenshot` ou ton raccourci habituel. Les images sont enregistrées par défaut dans `/userdata/screenshots/`.
+
+Sous Xorg, un jeu peut créer un autre écran X. Le service utilise le bureau transmis à Moonlight pour les captures. La ligne **Captures Batocera** de `/userdata/system/services/SUNSHINE status` indique l’écran retenu, par exemple `Xorg :0`. La mention `Sélection native` indique que Batocera choisit lui-même l’écran.
+
+Sur les versions compatibles, le service monte temporairement une copie de la commande sur `/usr/bin/batocera-screenshot`. Il conserve le fichier d’origine et retire le montage à l’arrêt. Wayland garde sa gestion habituelle. Pour désactiver la correction, lance `touch /userdata/system/sunshine/x11-screenshot.off` puis redémarre le service. Pour la réactiver, supprime ce fichier et redémarre le service.
+
 ## Mises à jour et gestion du service
 
 Les mises à jour automatiques sont activées par défaut à la première installation. Le service vérifie au démarrage si la dernière tentative remonte à au moins 24 h. La préférence persiste après une réinstallation. Quitte le jeu et le flux avant une opération qui redémarre Sunshine.
@@ -97,5 +105,7 @@ On **Batocera 43/44 x86_64**, wait for the Xorg or Wayland/labwc session to star
 If EmulationStation drops to one frame per second on Xorg with no active output, run `/userdata/system/services/SUNSHINE xorg-60 on`. This backs up any existing `/boot/postshare.sh` and adds a startup block for `-fakescreenfps 60`. Use `xorg-60 off` to remove it. Reboot after either change.
 
 For an existing installation, close the game and stream, then run `/userdata/system/services/SUNSHINE update`. The update moves the installation to `/userdata/system/sunshine/` automatically and removes known obsolete reports. If both directories contain data, the migration stops to protect your files. Keep private pairing data in `/userdata/system/.config/sunshine/`. Sunshine logs stay in RAM until reboot unless you set a custom `log_path`.
+
+Use `batocera-screenshot` or the usual hotkey. On supported Xorg systems, a temporary bind mount directs screenshots to the streamed desktop even when another X display exists. Stopping the service restores native selection. To opt out, create `/userdata/system/sunshine/x11-screenshot.off` and restart the service. Wayland is unaffected.
 
 Automatic updates run at service start at most once every 24 hours. Use `/userdata/system/services/SUNSHINE auto off` to pause them or `auto on` to resume. If a previous build is available, `/userdata/system/services/SUNSHINE rollback` restores it and pauses automatic updates. Settings and pairings stay in place.

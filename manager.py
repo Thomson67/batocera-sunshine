@@ -20,10 +20,10 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import assets
 
-VERSION = "4.4.0"
+VERSION = "4.4.1"
 X11_TOOL = "tools/headless_x11.py"
 DISPLAY_TOOLS = (X11_TOOL, "tools/drm_outputs.py", "tools/fallback_edid.py")
-TOOLS = (*DISPLAY_TOOLS, "tools/local_pads.py")
+TOOLS = (*DISPLAY_TOOLS, "tools/local_pads.py", "tools/x11_screenshot.py")
 FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh", *TOOLS)
 HOME = Path("/userdata/system")
 BASE = HOME / "sunshine"
@@ -238,6 +238,22 @@ def environment(mode):
     return dict(env, WAYLAND_DISPLAY="wayland-0", XDG_SESSION_TYPE="wayland")
 
 
+def native_xorg_display():
+    """Prefer a single native X server over stale or nested X11 sockets."""
+    try:
+        pids = sp.run(["pgrep", "-x", "Xorg|X"], capture_output=True,
+                      text=True, timeout=5, check=True).stdout.split()
+        if len(pids) != 1 or not pids[0].isdecimal():
+            return None
+        argv = Path(f"/proc/{pids[0]}/cmdline").read_bytes().split(b"\0")
+    except (OSError, sp.SubprocessError):
+        return None
+    if argv[0].rsplit(b"/", 1)[-1] not in (b"X", b"Xorg"):
+        return None
+    displays = [arg for arg in argv[1:] if re.fullmatch(rb":[0-9]+(?:\.[0-9]+)?", arg)]
+    return displays[0].decode() if len(displays) == 1 else None
+
+
 def x11_environment(env, pid):
     """Use only the two display variables from ES, never its entire environment."""
     session = env.copy()
@@ -250,6 +266,10 @@ def x11_environment(env, pid):
             session["DISPLAY"] = entry[8:].decode()
         if entry.startswith(b"XAUTHORITY=/"):
             session["XAUTHORITY"] = os.fsdecode(entry.split(b"=", 1)[1])
+    if "DISPLAY" not in session:
+        display = native_xorg_display()
+        if display:
+            session["DISPLAY"] = display
     if "DISPLAY" not in session and shutil.which("getLocalXDisplay"):
         name = sp.run(["getLocalXDisplay"], capture_output=True, text=True,
                       timeout=5).stdout.strip()
@@ -435,6 +455,21 @@ def hdmi_watch(parent, previous, env):
         previous = current
 
 
+def screenshot_session(env=None, status=False):
+    """Keep capture optional. A read-only /run or unsupported script cannot block streaming."""
+    try:
+        sys.path.insert(0, str(SRC / "tools"))
+        import x11_screenshot
+        if status:
+            return x11_screenshot.owned(RUNTIME)
+        if (BASE / "x11-screenshot.off").exists():
+            env = None
+        if env is not None or (RUNTIME / x11_screenshot.TARGET.name).is_file():
+            x11_screenshot.configure(RUNTIME, env)
+    except (ImportError, OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+        print(f"Capture Xorg indisponible ({exc}).", file=sys.stderr)
+
+
 def hdmi_start(env):
     snapshot = drm_snapshot()
     if not hdmi_disabled() and (snapshot or HDMI_STATE.exists()):
@@ -448,6 +483,13 @@ def hdmi_start(env):
             try:
                 hdmi_watch(parent, snapshot, env)
             finally:
+                # If Sunshine crashed on its own, release the capture override.
+                # Never remove the mount of a replacement service.
+                if os.getppid() != parent:
+                    with contextlib.suppress(OSError, RuntimeError):
+                        with lock("service.lock"):
+                            if not running():
+                                screenshot_session()
                 os._exit(0)
     except OSError as exc:
         print(f"Surveillance Xorg indisponible ({exc}).")
@@ -861,7 +903,10 @@ def stop():
             time.sleep(.1)
         else:
             raise RuntimeError("Sunshine ne s'est pas arrêté dans le délai prévu.")
+    screenshot_session()
     PID.unlink(missing_ok=True)
+    if screenshot_session(status=True):
+        raise RuntimeError("Impossible de libérer la capture Xorg. Réessaie après la capture en cours.")
 
 
 def group_alive(pid):
@@ -1208,8 +1253,7 @@ def rollback():
     if version(info["integration"]) < (4, 1, 4) and xorg_60_installed():
         configure_xorg_60(False)
     active = running()
-    if active:
-        stop()
+    stop()  # A stopped or crashed process can leave its capture mount behind.
     with contextlib.ExitStack() as undo:
         if active:
             undo.callback(start)
@@ -1322,7 +1366,9 @@ def main():
             hdmi_start(env)
             if not active_display() and not game_running():
                 x11_headless(env, report)
+            screenshot_session(env)
         else:
+            screenshot_session()
             env["PATH"] += os.pathsep + str(SRC / "bin")
         os.execvpe("bash", ["bash", SRC / "worker.sh", mode], library_env(SRC, env))
     elif cmd in ("start", "stop", "restart"):
@@ -1352,6 +1398,8 @@ def main():
         if backend(CURRENT) == "x11":
             xorg_60_status()
             hdmi_status()
+            display = screenshot_session(status=True)
+            print("Captures Batocera | " + (f"Xorg {display}" if display else "Sélection native"))
         if LOCAL_PADS.is_file():
             pads_command("status")
         if pid and WEB.is_file():
@@ -1381,5 +1429,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except BrokenPipeError:
+        # A caller such as 'status | head -1' already received what it wanted.
+        sys.exit(0)
     except (OSError, ValueError, RuntimeError, sp.SubprocessError, KeyError) as error:
         sys.exit(f"Erreur : {error}")
