@@ -85,7 +85,7 @@ int main(int argc, char **argv) {
     if (argc < 2 || fixture() != 42 || chdir(getenv("FIXTURE"))) return 1;
     if (strcmp(argv[1], "--version") == 0) {
         if (argc != 2) return 1;
-    } else if (argc != 3 || strcmp(argv[2], "csrf_allowed_origins=https://192.168.10.42:47990,"
+    } else if (argc != 4 || strncmp(argv[3], "log_path=", 9) || strcmp(argv[2], "csrf_allowed_origins=https://192.168.10.42:47990,"
                                   "https://bato-salon:47990,https://bato-salon.local:47990")) return 1;
     FILE *f = fopen("calls", "a");
     if (!f) return 1;

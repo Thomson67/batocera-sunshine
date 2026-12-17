@@ -1,8 +1,8 @@
-"""Exercise the HDMI test's EDID and xrandr checks without accessing a GPU."""
+"""Exercise the Xorg service's EDID and xrandr checks without accessing a GPU."""
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from tools import headless_x11 as x11
 from tools.fallback_edid import fallback_edid
@@ -219,7 +219,7 @@ class HoldTest(unittest.TestCase):
         self.assertEqual(self.events[-2:], [b"reset", b"detect"])
         self.assertFalse(x11.PROFILE.exists())
 
-    def test_adopt_running_test_without_modeset(self):
+    def test_adopt_legacy_override_without_modeset(self):
         self.apply()
         info = json.loads(self.state.read_text())
         for key in ("source", "managed", "bdf"):
@@ -232,6 +232,28 @@ class HoldTest(unittest.TestCase):
         self.assertFalse(self.events)
         x11.disable()
         self.assertEqual(self.events[:2], [b"reset", b"detect"])
+
+    def test_unknown_owner_or_invalid_state_never_replaces_profile(self):
+        self.apply()
+        info = json.loads(self.state.read_text())
+        self.events.clear()
+        saved = x11.PROFILE.read_bytes()
+        for data in (dict(info, managed="other-owner"), dict(info, name=""), [], {}):
+            with self.subTest(data=data):
+                self.state.write_text(json.dumps(data))
+                before = self.state.read_bytes()
+                for action in (x11.automatic, x11.disable):
+                    with self.assertRaises(RuntimeError):
+                        action()
+                self.assertEqual(self.state.read_bytes(), before)
+                self.assertEqual(x11.PROFILE.read_bytes(), saved)
+                self.assertEqual(self.events, [])
+
+    def test_successful_verification_requires_no_monitor_dump(self):
+        with patch.object(x11, "run", side_effect=self.run_video) as run, patch("builtins.print") as log:
+            self.apply()
+        self.assertNotIn(call("xrandr", "--listactivemonitors"), run.call_args_list)
+        self.assertNotIn("Screen 0:", str(log.call_args_list))
 
     def test_idle_but_connected_display_uses_real_mode_without_override(self):
         self.before = (ACTIVE.replace("current 1920 x 1080", "current 320 x 200")

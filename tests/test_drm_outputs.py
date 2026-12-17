@@ -107,6 +107,8 @@ class Selection(unittest.TestCase):
         collision = replace(self.hdmi, bdf=gpu2.bdf, path=Path("card1-HDMI-A-1"))
         with self.assertRaises(RuntimeError):
             choose([collision, self.hdmi], report)
+        with self.assertRaises(RuntimeError):
+            choose([replace(collision, connector_id=None), self.hdmi], report)
 
     def test_retained_desktop_only_on_matching_port(self):
         enabled = replace(self.hdmi, enabled=True)

@@ -4,7 +4,7 @@ output_name = SUNSHINE
 sunshine_name = BATOCERA
 locale = fr
 upnp = disabled
-min_log_level = info
+min_log_level = warning
 system_tray = disabled
 # The service adds this PC's local HTTPS origins at startup.
 # Optional custom HTTPS origin for a trusted reverse proxy:

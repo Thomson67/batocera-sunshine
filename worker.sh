@@ -1,5 +1,5 @@
 #!/bin/bash
-# The manager sets the environment and redirects this worker's log.
+# The manager prepares the session environment.
 set -eu
 MANAGER="$(dirname "$0")/manager.py"
 if [[ ${1:-} == x11 ]]; then
@@ -74,7 +74,12 @@ def shortcuts():
         if RC.read_bytes() != original:
             raise OSError('rc.xml changed during startup')
         shutil.copymode(RC, tmp.name)
-        shutil.copy2(RC, backup)
+        # Batocera may regenerate rc.xml on each start. Keep the first
+        # pre-Sunshine copy instead of replacing it on every reload.
+        if not backup.exists():
+            with backup.open("xb") as saved:
+                os.fchmod(saved.fileno(), 0o600)
+                saved.write(original)
         os.replace(tmp.name, RC)
     finally:
         Path(tmp.name).unlink(missing_ok=True)

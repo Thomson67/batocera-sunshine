@@ -20,13 +20,16 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import assets
 
-VERSION = "4.3.0"
+VERSION = "4.4.0"
 X11_TOOL = "tools/headless_x11.py"
 DISPLAY_TOOLS = (X11_TOOL, "tools/drm_outputs.py", "tools/fallback_edid.py")
 TOOLS = (*DISPLAY_TOOLS, "tools/local_pads.py")
 FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh", *TOOLS)
 HOME = Path("/userdata/system")
-BASE = HOME / "sunshine-test"
+BASE = HOME / "sunshine"
+LEGACY = HOME / "sunshine-test"
+RUNTIME = Path("/run/batocera-sunshine")
+OUTPUT = Path(os.devnull)
 LOCAL_PADS = BASE / "pads-local.on"
 HDMI_PROFILE = BASE / "hdmi-profile.json"
 HDMI_OFF = BASE / "hdmi-auto.off"
@@ -37,7 +40,6 @@ CURRENT, PREVIOUS = BASE / "current", BASE / "previous"
 RELEASES = BASE / "releases"
 CONF = BASE / "sunshine.conf"
 X11_CONF = BASE / "sunshine-x11.conf"
-LOG = BASE / "sunshine-service.log"
 PID = Path("/run/batocera-sunshine.pid")
 WEB = Path("/run/batocera-sunshine.urls")
 LAN_OFF = BASE / "lan-origins.off"
@@ -140,9 +142,9 @@ def start_pads(pid):
     if not pid or not LOCAL_PADS.is_file():
         return
     try:
-        with LOG.open("ab") as log:
+        with OUTPUT.open("ab") as output:
             sp.Popen([sys.executable, "-IBu", SRC / "manager.py", "_pads", str(pid), birth(pid)],
-                     stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT, cwd=BASE,
+                     stdin=sp.DEVNULL, stdout=output, stderr=sp.STDOUT, cwd=BASE,
                      start_new_session=pid != os.getpid())
     except OSError as exc:
         print(f"Priorité locale indisponible ({exc}).")
@@ -192,6 +194,10 @@ def serve():
             WEB.write_text("\n".join(urls) + "\n")
     except (OSError, UnicodeError) as exc:
         print(f"Adresses locales indisponibles ({exc}).")
+    # Sunshine rotates its own files. Keep them in RAM unless the owner
+    # explicitly configured a log path. Never point a rotating log at a device.
+    if "log_path" not in sunshine_settings(config):
+        argv.append(f"log_path={RUNTIME / 'sunshine.log'}")
     display = f"Xorg, DISPLAY={os.environ['DISPLAY']}" if config == X11_CONF else "Wayland"
     start_pads(os.getpid())
     print(f"Launching Sunshine ({display})")
@@ -276,9 +282,6 @@ def x11_session(env, wait=False):
                 query = xrandr(session, "--query")
                 if query.returncode == 0:
                     print(f"Xorg accessible sur {session['DISPLAY']}. Capture X11.")
-                    for line in query.stdout.splitlines():
-                        if " connected " in line:
-                            print(line)
                     return session, query.stdout
                 reason = f"xrandr sur {session['DISPLAY']} : {query.stderr.strip()[:300]}"
             except sp.TimeoutExpired:
@@ -470,7 +473,7 @@ XORG_HOOK = HOOK_START + br'''if [ "${1:-}" = start ]; then
         rc=/etc/X11/xinit/xserverrc
         [ ! -e "$rc" ] && [ ! -L "$rc" ] || exit 0
         [ -f /userdata/system/services/SUNSHINE ] || exit 0
-        grep -Eq '"backend"[[:space:]]*:[[:space:]]*"x11"' /userdata/system/sunshine-test/current/version.json || exit 0
+        grep -Eq '"backend"[[:space:]]*:[[:space:]]*"x11"' /userdata/system/sunshine/current/version.json || exit 0
         grep -Eq '^[[:space:]]*(/usr/bin/)?startx[[:space:]]*&?[[:space:]]*$' /etc/init.d/S31emulationstation || exit 0
         /usr/bin/X -help 2>&1 | grep -Eq '^[[:space:]]*-fakescreenfps[[:space:]]' || exit 0
         tmp=$(mktemp "$rc.XXXXXX") || exit 0
@@ -481,6 +484,7 @@ XORG_HOOK = HOOK_START + br'''if [ "${1:-}" = start ]; then
     ) || echo "Sunshine: standard Xorg startup." >&2
 fi
 ''' + HOOK_END
+OLD_HOOK = XORG_HOOK.replace(bytes(BASE) + b"/current/", bytes(LEGACY) + b"/current/")
 NEW_POSTSHARE = b"#!/bin/bash\n# Created by batocera-sunshine\n" + XORG_HOOK
 
 
@@ -507,7 +511,7 @@ def check_xorg_60():
 
 def edit_postshare(original, enable):
     """Return updated bytes, or None for a file created solely by this tool."""
-    data = original or b""
+    data = (original or b"").replace(OLD_HOOK, XORG_HOOK, 1)
     if HOOK_START.strip() in data or HOOK_END.strip() in data:
         if data.count(HOOK_START.strip()) != 1 or data.count(HOOK_END.strip()) != 1 or XORG_HOOK not in data:
             raise RuntimeError("Bloc xorg-60 modifié ou en double dans postshare.sh. Fichier préservé.")
@@ -554,8 +558,7 @@ def postshare_change(enable):
     return path, original, updated
 
 
-def configure_xorg_60(enable):
-    path, original, updated = postshare_change(enable)
+def write_postshare(path, original, updated):
     if updated != original:
         if original is not None and original != NEW_POSTSHARE:
             backups = BASE / "boot-backups"
@@ -579,6 +582,10 @@ def configure_xorg_60(enable):
                 path.unlink()
             else:
                 os.replace(stage, path)
+
+
+def configure_xorg_60(enable):
+    write_postshare(*postshare_change(enable))
     if (not enable and not SERVER_RC.is_symlink() and SERVER_RC.is_file()
             and SERVER_RC.read_bytes() == XORG_RC):
         SERVER_RC.unlink()
@@ -611,7 +618,7 @@ def ensure_devices():
             sp.run(["modprobe", module], timeout=10)
 
 
-def preflight(boot):
+def preflight(boot, root=BASE):
     if os.uname().machine != "x86_64":
         raise RuntimeError("Batocera x86_64 requis.")
     required = ("bash", "awk", "sleep", "dirname", "curl", "python3", "pgrep", "batocera-services")
@@ -619,7 +626,7 @@ def preflight(boot):
     if missing:
         raise RuntimeError("Composants système absents : " + ", ".join(missing))
     # S99userservices may start before either display server or ES is ready.
-    mode = backend(CURRENT) if boot else detect_backend()
+    mode = backend(root / "current") if boot else detect_backend()
     if mode == "x11" and not shutil.which("xrandr"):
         raise RuntimeError("xrandr est absent de cette image Xorg de Batocera.")
     env = environment(mode)
@@ -668,12 +675,12 @@ def validate_app(app, tmp, env, old=None):
     if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
         raise ValueError("AppImage ELF x86_64 invalide.")
     app.chmod(0o755)
-    test = tmp / "probe"
-    test.mkdir()
-    probe = dict(env, HOME=str(test), XDG_CONFIG_HOME=str(test / ".config"), LC_ALL="C")
+    sandbox = tmp / "validation"
+    sandbox.mkdir()
+    probe = dict(env, HOME=str(sandbox), XDG_CONFIG_HOME=str(sandbox / ".config"), LC_ALL="C")
     installed = {}
     while True:
-        result = sp.run([app, "--version"], env=library_env(app.parent, probe), cwd=test,
+        result = sp.run([app, "--version"], env=library_env(app.parent, probe), cwd=sandbox,
                         stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=25)
         if result.returncode == 0:
             return installed
@@ -727,7 +734,7 @@ def include_tool(name):
         raise ValueError(f"Module invalide ({name}, {exc}).") from exc
 
 
-def prepare(tmp, old, local, mode, env, check=False):
+def prepare(tmp, old, local, mode, env, check=False, root=BASE):
     """Build a complete candidate on the same filesystem without touching the service."""
     previous = metadata(old)
     libraries = previous.pop("libraries", {})
@@ -738,7 +745,7 @@ def prepare(tmp, old, local, mode, env, check=False):
         source = Path(local).resolve(strict=True)
         remote = {"tag": "local", "sha256": assets.sha(source)}
     else:
-        source = (old or BASE) / APP
+        source = (old or root) / APP
         remote = assets.latest(tmp)
         tag = previous.get("tag", "local")
         if tag != "local" and version(remote["tag"]) < version(tag):
@@ -787,8 +794,13 @@ def prepare(tmp, old, local, mode, env, check=False):
 
 
 @contextlib.contextmanager
-def lock(name):
-    with (BASE / name).open("a") as f:
+def lock(name, folder=RUNTIME):
+    if folder == RUNTIME:
+        RUNTIME.mkdir(mode=0o700, exist_ok=True)
+        if RUNTIME.is_symlink() or RUNTIME.stat().st_uid != os.geteuid() or RUNTIME.stat().st_mode & 0o077:
+            raise RuntimeError("Répertoire temporaire Sunshine non sécurisé.")
+    fd = os.open(folder / name, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -827,12 +839,12 @@ def start():
     if not config.is_file() or not (CURRENT / APP).is_file():
         raise RuntimeError("Installation incomplète. Relance install.sh.")
     WEB.unlink(missing_ok=True)
-    with LOG.open("ab") as log:
+    with OUTPUT.open("ab") as output:
         proc = sp.Popen([sys.executable, "-IBu", CURRENT / "manager.py", "_boot"],
-                        stdout=log, stderr=sp.STDOUT, stdin=sp.DEVNULL,
+                        stdout=output, stderr=sp.STDOUT, stdin=sp.DEVNULL,
                         start_new_session=True, cwd=BASE)
     PID.write_text(f"{proc.pid} {birth(proc.pid)}\n")
-    print(f"Démarrage en cours (PID {proc.pid}). Journal : {LOG}")
+    print(f"Démarrage en cours (PID {proc.pid}).")
 
 
 def stop():
@@ -848,7 +860,7 @@ def stop():
                 break
             time.sleep(.1)
         else:
-            raise RuntimeError("Sunshine ne s'est pas arrêté. Consulte le journal.")
+            raise RuntimeError("Sunshine ne s'est pas arrêté dans le délai prévu.")
     PID.unlink(missing_ok=True)
 
 
@@ -882,7 +894,7 @@ def select(link, target):
     if not target:
         link.unlink(missing_ok=True)
         return
-    staged = BASE / ("." + link.name + ".new")
+    staged = link.parent / ("." + link.name + ".new")
     staged.unlink(missing_ok=True)
     staged.symlink_to(target)
     os.replace(staged, link)
@@ -896,140 +908,319 @@ def auto(enabled):
     print("Mises à jour automatiques " + ("activées." if enabled else "désactivées."))
 
 
-def install_service(tmp, managed):
-    # Only the single valid service name ever enters services/.
-    SERVICE.parent.mkdir(exist_ok=True)
-    if SERVICE.exists() and SERVICE.read_bytes() == (SRC / "SUNSHINE").read_bytes():
-        SERVICE.chmod(0o755)
+def generation(root, name):
+    """Only operate on our own direct release directories."""
+    link, builds = root / name, root / "releases"
+    if builds.is_symlink() or (builds.exists() and not builds.is_dir()):
+        raise RuntimeError(f"Répertoire de versions non reconnu : {builds}.")
+    if not link.is_symlink() and not link.exists():
         return None
-    launcher = tmp / "launcher"
-    shutil.copyfile(SRC / "SUNSHINE", launcher)
-    launcher.chmod(0o755)
-    backup = None
-    if SERVICE.exists():
+    # A power loss after a directory rename can leave a v4 absolute link.
+    # Recover only a direct release with the same name inside the new tree.
+    target = link.readlink() if link.is_symlink() else link
+    if (root == BASE and not LEGACY.exists() and target.parent == LEGACY / "releases"
+            and re.fullmatch(r"build-[0-9]+", target.name)):
+        target = (builds / target.name).resolve(strict=True)
+    else:
+        target = link.resolve(strict=True)
+    if (not link.is_symlink() or target.parent != builds.resolve()
+            or not re.fullmatch(r"build-[0-9]+", target.name)
+            or (target / "version.json").is_symlink() or not (target / "version.json").is_file()):
+        raise RuntimeError(f"Lien de version non reconnu : {link}.")
+    return builds / target.name
+
+
+def install_root():
+    for path in (BASE, LEGACY):
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise RuntimeError(f"Chemin d'installation non reconnu : {path}.")
+    if not LEGACY.exists():
+        return BASE
+    if BASE.exists() and any(BASE.iterdir()):
+        raise RuntimeError(f"Deux dossiers existent ({BASE}, {LEGACY}). Aucun fichier fusionné.")
+    if not any((LEGACY / name).is_file() for name in ("current/version.json", CONF.name, X11_CONF.name, APP)):
+        raise RuntimeError(f"Ancien dossier non reconnu : {LEGACY}. Aucun fichier déplacé.")
+    return LEGACY
+
+
+def replace_file(tmp, undo, path, data, mode=None):
+    """Publish on the same filesystem and retain the original until activation."""
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise RuntimeError(f"Fichier non géré : {path}.")
+    staged = tmp / "replacement"
+    staged.write_bytes(data)
+    if path.exists():
+        original = tmp / f"save-{time.time_ns()}"
+        shutil.copy2(path, original)
+        undo.callback(os.replace, original, path)
+        shutil.copymode(path, staged)
+    else:
+        undo.callback(path.unlink, missing_ok=True)
+    if mode is not None:
+        staged.chmod(mode)
+    os.replace(staged, path)
+
+
+def relocate(tmp, undo, previous):
+    # Rebase the rollback version as well. A rollback must not recreate
+    # the retired installation directory, even when it runs an older manager.
+    paths = [CONF, X11_CONF]
+    if previous:
+        if (previous / "tools").is_symlink():
+            raise RuntimeError("Répertoire de modules inattendu.")
+        paths.extend(previous / name for name in ("manager.py", "SUNSHINE", X11_TOOL))
+    for path in paths:
+        if path.is_symlink():
+            raise RuntimeError(f"Lien personnalisé à vérifier avant migration : {path}.")
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        new = data.replace(bytes(LEGACY) + b"/", bytes(BASE) + b"/")
+        if path.name == "manager.py":
+            new = new.replace(b'BASE = HOME / "sunshine-test"', b'BASE = HOME / "sunshine"')
+            new = new.replace(b'LOG = BASE / "sunshine-service.log"', b'LOG = Path(os.devnull)')
+            compile(new, str(path), "exec")
+        if data != new:
+            replace_file(tmp, undo, path, new)
+
+
+def finish_handoff(redirect=True):
+    # The outgoing boot process execs its original absolute path one last time.
+    marker = BASE / ".boot-handoff"
+    if (not BASE.is_symlink() and marker.is_file() and not marker.is_symlink()
+            and marker.read_bytes() == bytes(LEGACY)):
+        if LEGACY.is_symlink() and LEGACY.readlink() == BASE:
+            LEGACY.unlink()
+            if redirect:
+                with OUTPUT.open("ab") as output:
+                    for fd in (1, 2):
+                        os.dup2(output.fileno(), fd)
+        marker.unlink()
+
+
+def stop_legacy(root):
+    # Never let a stale v3 PID file stop a different process after reboot.
+    legacy = root / "sunshine-service.pid"
+    if legacy.is_file():
+        value = legacy.read_text().strip()
+        cmd = Path(f"/proc/{value}/cmdline") if value.isdecimal() else None
+        if not cmd or not cmd.exists() or not any(
+                x in cmd.read_bytes().split(b"\0") for x in (bytes(SERVICE), bytes(root / CONF.name))):
+            legacy.unlink()
+    sp.run(["batocera-services", "stop", "SUNSHINE"], check=True)
+
+
+def install_service(tmp, undo, managed):
+    SERVICE.parent.mkdir(exist_ok=True)
+    launcher = (SRC / "SUNSHINE").read_bytes()
+    if SERVICE.is_file() and SERVICE.read_bytes() == launcher and os.access(SERVICE, os.X_OK):
+        return
+    previous_launcher = launcher.replace(bytes(BASE) + b"/current/", bytes(LEGACY) + b"/current/")
+    if SERVICE.is_file() and (not managed or SERVICE.read_bytes() != previous_launcher):
         backups = BASE / "service-backups"
-        backups.mkdir(exist_ok=True)
+        backups.mkdir(mode=0o700, exist_ok=True)
         backup = backups / f"SUNSHINE.{time.time_ns()}"
         shutil.copy2(SERVICE, backup)
+        undo.callback(backup.unlink)
         print(f"Service sauvegardé dans {backup}")
-    if backup and not managed:
-        # A v3 PID file in /userdata can refer to an unrelated process after reboot.
-        legacy = BASE / "sunshine-service.pid"
-        if legacy.is_file():
-            value = legacy.read_text().strip()
-            cmd = Path(f"/proc/{value}/cmdline") if value.isdecimal() else None
-            if not cmd or not cmd.exists() or not any(
-                    x in cmd.read_bytes().split(b"\0") for x in (bytes(SERVICE), bytes(CONF))):
-                legacy.unlink()
-        sp.run(["batocera-services", "stop", "SUNSHINE"], check=True)
-    try:
-        os.replace(launcher, SERVICE)
-    except OSError:
-        if backup and not managed:
-            sp.run(["batocera-services", "start", "SUNSHINE"])
-        raise
-    return backup
+    replace_file(tmp, undo, SERVICE, launcher, 0o755)
 
 
-def activate(tmp, candidate, old, action, no_auto):
+def retire_artifacts(migrating):
+    """Only identified project outputs, never a wildcard cleanup of user logs."""
+    for name in ("service.lock", "update.lock"):
+        path = BASE / name
+        if not path.is_symlink() and path.is_file() and path.stat().st_size == 0:
+            path.unlink()
+    if not migrating:
+        return
+    names = {"network-check.log", "diagnostic-reboot.log", "diagnostic-service.log",
+             "sunshine-display-check.txt", "hdmi-batocera.txt", "hdmi-windows.txt",
+             "sunshine-service.log", "diagnostic-hdmi.txt"}
+    # Leave explicit log destinations to their owner.
+    custom = {Path(value).name for p in (CONF, X11_CONF) if p.is_file()
+              if (value := sunshine_settings(p).get("log_path"))}
+    native = HOME / ".config/sunshine"
+    if not custom and not native.parent.is_symlink() and not native.is_symlink() and native.is_dir():
+        for path in native.iterdir():
+            if (re.fullmatch(r"sunshine\.log(?:\.[0-9]+)?", path.name)
+                    and not path.is_symlink() and path.is_file()):
+                path.unlink()
+    for path in BASE.iterdir():
+        if path.name in custom or path.is_symlink() or not path.is_file():
+            continue
+        if path.name in names or re.fullmatch(r"sunshine-test[0-9]*\.log", path.name):
+            path.unlink()
+        elif path.name == "test.log":
+            with path.open("rb") as stream:
+                header = stream.read(8192)
+            if b"Sunshine version:" in header or b"sunshine.AppImage" in header:
+                path.unlink()
+    for name in ("diagnostic-hdmi.sh", "diagnostic-hdmi.txt"):
+        path = HOME / name
+        if path.is_file() and not path.is_symlink():
+            with path.open("rb") as stream:
+                header = stream.read(8192)
+            if b"Diagnostic HDMI Batocera" in header and b"SOURCE WINDOWS" in header:
+                path.unlink()
+    for name in ("SUNSHINE.bak", "SUNSHINE-v2", "SUNSHINE-v3"):
+        path = SERVICE.parent / name
+        if path.is_file() and not path.is_symlink() and b"sunshine" in path.read_bytes().lower():
+            backups = BASE / "service-backups"
+            backups.mkdir(mode=0o700, exist_ok=True)
+            path.rename(backups / f"{name}.{time.time_ns()}")
+
+
+def switch(undo, link, target):
+    original = link.readlink() if link.is_symlink() else None
+    select(link, Path(os.path.relpath(target, link.parent)) if target else None)
+    undo.callback(select, link, original)
+
+
+def restore_boot(path, original, updated):
+    if not path.is_symlink() and path.is_file() and path.read_bytes() == updated:
+        write_postshare(path, updated, original)
+
+
+def activate(tmp, candidate, root, old, prior, action, no_auto, hook, migrating):
     installing = action == "install"
     background = action == "_auto-update"
-    was_running = bool(running()) and not background
-    prior = PREVIOUS.resolve() if PREVIOUS.is_dir() else None
-    release = old
-    if candidate:
-        release = RELEASES / f"build-{time.time_ns()}"
-        candidate.rename(release)
-    config = config_path(release)
-    if not config.exists():
-        if config == X11_CONF:
-            # Leave encoder, output and server name to Sunshine on this host.
-            (tmp / "config").write_text("capture = x11\nlocale = fr\nupnp = disabled\n"
-                                        "min_log_level = info\nsystem_tray = disabled\n")
-        else:
-            shutil.copyfile(release / "sunshine.conf.example", tmp / "config")
-        os.replace(tmp / "config", config)
-    if candidate and was_running:
-        stop()
-    backup = None
-    had_service = SERVICE.exists()
-    try:
-        if candidate:
-            select(PREVIOUS, old)
-            select(CURRENT, release)
-        if installing:
-            backup = install_service(tmp, managed=old is not None)
-            sp.run(["batocera-services", "enable", "SUNSHINE"], check=True)
-        if no_auto:
-            auto(False)
-        LAST.touch()
-        if installing or (candidate and was_running):
-            start()
-    except Exception:
-        select(CURRENT, old)
-        select(PREVIOUS, prior)
-        if backup:
-            shutil.copy2(backup, SERVICE)
-            if not old:
-                sp.run(["batocera-services", "start", "SUNSHINE"])
-            elif was_running:
+    with contextlib.ExitStack() as resume, lock("service.lock"), contextlib.ExitStack() as locks:
+        if root == LEGACY:
+            locks.enter_context(lock("service.lock", root))
+        if background and (root / OFF.name).exists():
+            return
+        if SERVICE.is_symlink() or (SERVICE.exists() and not SERVICE.is_file()):
+            raise RuntimeError("Lanceur SUNSHINE non reconnu.")
+        for path in (CONF, X11_CONF, OFF, LAST, BASE / "service-backups", BASE / "boot-backups"):
+            if (root / path.name).is_symlink():
+                raise RuntimeError(f"Lien personnalisé à vérifier : {root / path.name}.")
+        active = not background and bool(running())
+        if active and (candidate or migrating):
+            stop()
+            resume.callback(sp.run, ["bash", SERVICE, "start"])
+        elif installing and not old and SERVICE.exists():
+            stop_legacy(root)
+            resume.callback(sp.run, ["batocera-services", "start", "SUNSHINE"])
+
+        with contextlib.ExitStack() as undo:
+            if root == LEGACY:
+                LEGACY.rename(BASE)
+                undo.callback(BASE.rename, LEGACY)
+                old = RELEASES / old.name if old else None
+                prior = RELEASES / prior.name if prior else None
+            if migrating:
+                relocate(tmp, undo, old if candidate else prior)
+            BASE.mkdir(mode=0o700, exist_ok=True)
+            RELEASES.mkdir(exist_ok=True)
+            release = old
+            if candidate:
+                release = RELEASES / f"build-{time.time_ns()}"
+                candidate.rename(release)
+                undo.callback(shutil.rmtree, release, ignore_errors=True)
+            config = config_path(release)
+            if not config.exists():
+                default = (b"capture = x11\nlocale = fr\nupnp = disabled\n"
+                           b"min_log_level = warning\nsystem_tray = disabled\n"
+                           if config == X11_CONF else (release / "sunshine.conf.example").read_bytes())
+                replace_file(tmp, undo, config, default, 0o600)
+            if candidate or migrating:
+                switch(undo, PREVIOUS, old if candidate else prior)
+                switch(undo, CURRENT, release)
+            if installing or migrating:
+                install_service(tmp, undo, managed=old is not None)
+            if hook and hook[1] != hook[2]:
+                undo.callback(restore_boot, *hook)
+                write_postshare(*hook)
+            if installing:
+                sp.run(["batocera-services", "enable", "SUNSHINE"], check=True)
+            if no_auto and not OFF.exists():
+                auto(False)
+                undo.callback(OFF.unlink, missing_ok=True)
+            LAST.touch()
+            if root == LEGACY and background:
+                marker = BASE / ".boot-handoff"
+                with marker.open("xb") as file:
+                    file.write(bytes(LEGACY))
+                undo.callback(marker.unlink)
+                LEGACY.symlink_to(BASE)
+                undo.callback(LEGACY.unlink)
+            if installing or (active and (candidate or migrating)):
                 start()
-        elif not had_service:
-            SERVICE.unlink(missing_ok=True)
-        elif was_running and old:
-            start()
-        raise
-    if candidate:
-        print("Nouvelle version installée.")
-        if (prior and prior.parent == RELEASES and prior not in (old, release)
-                and re.fullmatch(r"build-[0-9]+", prior.name) and (prior / "version.json").is_file()):
-            shutil.rmtree(prior, ignore_errors=True)
+            undo.pop_all()
+            resume.pop_all()
+
+        if candidate:
+            print("Nouvelle version installée.")
+            if prior and prior not in (old, release):
+                shutil.rmtree(prior, ignore_errors=True)
+        try:
+            retire_artifacts(migrating)
+        except (OSError, UnicodeError) as exc:
+            print(f"Nettoyage incomplet ({exc}).")
 
 
 def deploy(action, local=None, no_auto=False, xorg_60=False):
     background = action == "_auto-update"
-    if background and OFF.exists():
-        return
-    mode, env = preflight(background)
-    if xorg_60:
-        check_xorg_60()
-        postshare_change(True)  # reject incompatible boot scripts before replacing a working service
-    BASE.mkdir(exist_ok=True)
-    RELEASES.mkdir(exist_ok=True)
-    with lock("update.lock"), tempfile.TemporaryDirectory(dir=BASE, prefix=".stage-") as work:
-        try:
-            (Path(work) / "link-test").symlink_to(RELEASES)
-        except OSError as exc:
-            raise RuntimeError("/userdata doit accepter les liens symboliques (ex. ext4).") from exc
-        old = CURRENT.resolve() if CURRENT.is_dir() else None
+    with lock("update.lock"), contextlib.ExitStack() as locks:
+        if action == "install" and not running():
+            finish_handoff(redirect=False)
+        root = install_root()
+        if background and (root / OFF.name).exists():
+            return
+        if root == LEGACY and action != "_check":
+            locks.enter_context(lock("update.lock", root))
+        old = generation(root, "current")
+        prior = generation(root, "previous")
         if not old and action != "install":
             raise RuntimeError("Installe d'abord le service.")
-        candidate = prepare(Path(work), old, local, mode, env, check=action == "_check")
-        if action == "_check":
-            return
-        with lock("service.lock"):
-            if not background or not OFF.exists():
-                activate(Path(work), candidate, old, action, no_auto)
+        mode, env = preflight(background, root)
+        if xorg_60:
+            check_xorg_60()
+        migrating = root == LEGACY or any(
+            p.is_file() and not p.is_symlink() and bytes(LEGACY) + b"/current/manager.py" in p.read_bytes()
+            for p in ([SERVICE, old / "SUNSHINE"] if old else [SERVICE]))
+        hook = postshare_change(True) if xorg_60 or (migrating and xorg_60_installed()) else None
+        with tempfile.TemporaryDirectory(dir=HOME, prefix=".sunshine-") as work:
+            tmp = Path(work)
+            try:
+                (tmp / ".link").symlink_to(RELEASES)
+            except OSError as exc:
+                raise RuntimeError("/userdata doit accepter les liens symboliques (ex. ext4).") from exc
+            candidate = prepare(tmp, old, local, mode, env, check=action == "_check", root=root)
+            if action != "_check":
+                activate(tmp, candidate, root, old, prior, action, no_auto, hook, migrating)
                 if xorg_60:
-                    configure_xorg_60(True)
+                    print("Redémarre Batocera pour appliquer -fakescreenfps 60.")
 
 
 def rollback():
-    if not PREVIOUS.is_dir():
-        raise RuntimeError("Aucune version précédente gérée.")
-    old, target = CURRENT.resolve(), PREVIOUS.resolve()
+    old, target = generation(BASE, "current"), generation(BASE, "previous")
+    if (not old or not target or target == old or not os.access(target / APP, os.X_OK)
+            or not all((target / name).is_file() for name in ("manager.py", "worker.sh", "assets.py"))
+            or not config_path(target).is_file()):
+        raise RuntimeError("Aucune version précédente complète.")
+    info = metadata(target)
+    if assets.sha(target / APP) != info["sha256"]:
+        raise RuntimeError("AppImage précédente altérée. Retour annulé.")
     if (HDMI_PROFILE.exists() or HDMI_STATE.exists()) and not (target / "tools/drm_outputs.py").is_file():
         hdmi_configure(False, remember=False)
-    if version(metadata(target)["integration"]) < (4, 1, 4) and xorg_60_installed():
+    if version(info["integration"]) < (4, 1, 4) and xorg_60_installed():
         configure_xorg_60(False)
     active = running()
     if active:
         stop()
-    select(CURRENT, target)
-    select(PREVIOUS, old)
-    auto(False)
-    if active:
-        start()
+    with contextlib.ExitStack() as undo:
+        if active:
+            undo.callback(start)
+        switch(undo, CURRENT, target)
+        switch(undo, PREVIOUS, old)
+        if not OFF.exists():
+            auto(False)
+            undo.callback(OFF.unlink, missing_ok=True)
+        if active:
+            start()
+        undo.pop_all()
     print("Version précédente rétablie.")
 
 
@@ -1122,6 +1313,7 @@ def main():
         with lock("service.lock"):
             pads_command(*args)
     elif cmd == "_launch":
+        finish_handoff()
         ensure_devices()
         mode = backend(SRC)
         env = environment(mode)
@@ -1165,7 +1357,6 @@ def main():
         if pid and WEB.is_file():
             for url in WEB.read_text().splitlines():
                 print(f"Appairage Moonlight : {url}/pin")
-        print(f"Journal : {LOG}")
     elif cmd == "repair-batocera":
         with lock("update.lock"), lock("service.lock"):
             repair_batocera()

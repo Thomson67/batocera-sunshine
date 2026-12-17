@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Prefer Batocera pads over Sunshine's UHID gamepads for this session."""
 from dataclasses import dataclass
 import fcntl
@@ -6,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import signal
-import sys
 import time
 
 INPUT = Path("/sys/class/input")
@@ -24,7 +22,7 @@ def log(text):
     try:
         print(time.strftime("[%H:%M:%S]"), text, flush=True)
     except OSError:
-        pass  # A closed SSH terminal must never prevent restoration.
+        pass  # A log write failure must never prevent restoration.
 
 
 def field(path):
@@ -117,7 +115,7 @@ def scan():
             if parent.parent == UHID:
                 # A Bluetooth DualSense can also be under virtual/misc/uhid.
                 label, phys = identity(parent)
-                if phys.startswith(PHYS) or label.startswith(PREFIX) or name.startswith(PREFIX):
+                if phys.startswith(PHYS) or "libvirtualhid" in label.lower() or "libvirtualhid" in name.lower():
                     if label.startswith(PREFIX) and phys.startswith(PHYS):
                         driver = (parent / "driver").resolve(strict=True)
                         pad = Remote(parent, label, phys, driver, parent.stat().st_ino)
@@ -126,7 +124,7 @@ def scan():
                             continue
                     skipped.add(name)
                     continue
-            elif name.startswith(PREFIX) or "libvirtualhid" in name.lower():
+            elif "libvirtualhid" in name.lower():
                 skipped.add(name)
                 continue
             elif VIRTUAL in node.parents:
@@ -142,45 +140,45 @@ class Priority:
     def __init__(self):
         self.held = set()
         self.pending = set()
-        self.last = None
         self.retry = {}
-        self.restore_at = 0
+        self.reported = set()
         self.empty = 0
 
-    def restore(self):
+    def failed(self, pad, action, exc, delay):
+        # A persistent driver error must not fill the service log.
+        if pad not in self.reported:
+            log(f"{action} impossible pour {pad.hid.name} ({exc})")
+            self.reported.add(pad)
+        self.retry[pad] = time.monotonic() + delay
+
+    def restore(self, *, force=True):
         for pad in list(self.held):
+            if not force and self.retry.get(pad, 0) > time.monotonic():
+                continue
             try:
-                if pad.change(False):
-                    log("Manette Moonlight rétablie · " + pad.name)
-                self.held.remove(pad)
-            except FileNotFoundError:
-                if not pad.hid.exists():
-                    self.held.remove(pad)
-                else:
-                    self.restore_at = time.monotonic() + 5
-                    log(f"Pilote absent pour {pad.hid.name}, nouvel essai dans 5 s.")
+                pad.change(False)
             except OSError as exc:
-                self.restore_at = time.monotonic() + 5
-                log(f"Rattachement impossible pour {pad.hid.name} ({exc})")
+                if pad.hid.exists():
+                    self.failed(pad, "Rattachement", exc, 5)
+                    continue
+            self.held.remove(pad)
+            self.retry.pop(pad, None)
+            self.reported.discard(pad)
 
     def step(self):
-        local, remote, skipped = scan()
+        local, remote, _ = scan()
         # A stopped stream destroys its UHID devices. Do not retain stale IDs.
         self.held = {pad for pad in self.held if pad.hid.exists() and not pad.bound()}
-        state = (local, skipped)
-        if state != self.last:
-            log("Manettes locales · " + (", ".join(local) or "aucune"))
-            if skipped:
-                log("Profils laissés intacts · " + ", ".join(skipped))
-            self.last = state
+        present = remote | self.held
+        self.reported.intersection_update(present)
+        now = time.monotonic()
+        self.retry = {p: t for p, t in self.retry.items() if p in present and t > now}
         self.empty = 0 if local else self.empty + 1
         if not local:
             self.pending.clear()
-            if self.empty >= 3 and time.monotonic() >= self.restore_at:
-                self.restore()
+            if self.empty >= 3:
+                self.restore(force=False)
             return
-        now = time.monotonic()
-        self.retry = {p: t for p, t in self.retry.items() if p in remote and t > now}
         # Confirm both sides twice. Give a newly created controller time to initialize.
         for pad in self.pending & remote:
             if pad in self.retry:
@@ -188,10 +186,9 @@ class Priority:
             try:
                 if pad.change(True):
                     self.held.add(pad)
-                    log("Manette Moonlight suspendue · " + pad.name)
+                    self.reported.discard(pad)
             except OSError as exc:
-                self.retry[pad] = now + 15
-                log(f"Suspension impossible pour {pad.hid.name} ({exc})")
+                self.failed(pad, "Suspension", exc, 15)
         self.pending = remote
 
 
@@ -229,7 +226,7 @@ def watch(active, wait_seconds=0):
                 if stopping or not active():
                     return
                 if time.monotonic() >= deadline:
-                    raise SystemExit("La priorité locale est déjà en cours.")
+                    return  # Repeated 'pads on' while another watcher owns the lock.
                 time.sleep(.1)
         policy = Priority()
         try:
@@ -249,15 +246,3 @@ def watch(active, wait_seconds=0):
                 time.sleep(0.3)
             if policy.held:
                 log("Reconnexion Moonlight nécessaire pour recréer les manettes.")
-
-
-if __name__ == "__main__":
-    if sys.argv[1:] in ([], ["status"]):
-        status()
-    elif sys.argv[1:] == ["test"]:
-        status()
-        end = time.monotonic() + 120
-        log("Essai de 120 s. Ctrl+C pour rétablir les manettes à tout moment.")
-        watch(lambda: time.monotonic() < end)
-    else:
-        sys.exit("Utilisation · python3 -IBu local_pads.py [status|test]")

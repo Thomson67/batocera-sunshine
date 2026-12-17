@@ -20,7 +20,7 @@ STATE = WORK / "active.json"
 DRM = Path("/sys/class/drm")
 PORT = re.compile(r"(/sys/class/drm/(card\d+)-((?:HDMI-A|DP)-[1-9]\d*))")
 FIRMWARE = Path("/sys/module/drm/parameters/edid_firmware")
-PROFILE = Path("/userdata/system/sunshine-test/hdmi-profile.json")
+PROFILE = Path("/userdata/system/sunshine/hdmi-profile.json")
 SOURCE = PROFILE.parent / "hdmi-source"
 FORMAT = "batocera-sunshine-hdmi-v1"
 
@@ -68,19 +68,15 @@ def query():
 
 
 def inspect_screen(name):
-    report = query()
-    print("\n".join(line for line in report.splitlines()
-                    if line.startswith(("Screen ", name + " ")) or "*" in line))
-    print(run("xrandr", "--listactivemonitors"))
-    resolution = run("batocera-resolution", "currentResolution")
-    print(f"Résolution Batocera = {resolution!r}")
-    if not active_1080(report, name) or resolution != "1920x1080":
-        raise RuntimeError("La sortie 1080p60 n'est pas confirmée.")
+    if not active_1080(query(), name):
+        raise RuntimeError(f"Xorg n'a pas confirmé la sortie {name} en 1080p60.")
+    if run("batocera-resolution", "currentResolution") != "1920x1080":
+        raise RuntimeError("Batocera n'a pas confirmé la résolution 1920x1080.")
 
 
 @contextmanager
 def debugfs():
-    # Keep the diagnostic interface private and unmount only our own mount.
+    # Keep DRM overrides private and unmount only our own mount.
     for line in Path("/proc/mounts").read_text().splitlines():
         _, directory, kind, *_ = line.split()
         if kind == "debugfs" and directory == "/sys/kernel/debug":
@@ -152,18 +148,32 @@ def profile():
     raise RuntimeError("Profil HDMI incomplet ou modifié.")
 
 
+def read_state():
+    info = json.loads(private(STATE).read_bytes())
+    # Older versions did not write an owner tag. Never claim a different owner's override.
+    if (not isinstance(info, dict) or info.get("managed", FORMAT) != FORMAT
+            or not isinstance(info.get("port"), str) or Path(info["port"]).parent != DRM
+            or not isinstance(info.get("name"), str)
+            or not re.fullmatch(r"(?:HDMI-A|HDMI|DP|DisplayPort)-?\d+", info["name"])
+            or not isinstance(info.get("digest"), str)
+            or not re.fullmatch(r"[a-f0-9]{64}", info["digest"])
+            or ("managed" in info and not isinstance(info.get("bdf"), str))):
+        raise RuntimeError("État HDMI non reconnu. Affichage préservé.")
+    return info
+
+
 def adopt_legacy():
     if PROFILE.exists() or PROFILE.is_symlink():
         profile()  # Never replace an unrelated file.
     if STATE.exists():
-        info = json.loads(private(STATE).read_text())
+        info = read_state()
         port = info["port"]
         with debugfs() as root:
             status, override, force = nodes(root, port)
             data = override.read_bytes()
             if (force.read_text().strip() != "on" or status.read_text().strip() != "connected"
                     or hashlib.sha256(data).hexdigest() != info["digest"]):
-                raise RuntimeError("Le forçage HDMI actif ne correspond plus au test.")
+                raise RuntimeError("La sortie HDMI active ne correspond plus à la configuration enregistrée.")
     elif SOURCE.is_symlink() or (SOURCE / "port").exists() or (SOURCE / "edid.bin").exists():
         private(SOURCE, directory=True)
         port = private(SOURCE / "port").read_text().strip()
@@ -198,10 +208,9 @@ def store_profile(bdf, connector, data):
 def disable():
     saved = profile()[0] if PROFILE.exists() else None
     if STATE.exists():
-        info = json.loads(private(STATE).read_text())
+        info = read_state()
         managed = info.get("managed") == FORMAT
-        # The temporary v4.1.5 test has no owner tag. Match the adopted
-        # digest and PCI device before undoing that older format.
+        # Match the digest and PCI device before undoing an untagged override.
         if not managed and saved and info["digest"] == saved["digest"]:
             managed = any(str(p.path) == info["port"] and (p.bdf, p.connector)
                           == (saved["bdf"], saved["connector"]) for p in drm_outputs.outputs(DRM))
@@ -215,7 +224,7 @@ def disable():
 
 
 def undo(root):
-    info = json.loads(private(STATE).read_text())
+    info = read_state()
     if "bdf" in info:
         card = Path(info["port"]).name.split("-", 1)[0]
         if (DRM / card / "device").resolve(strict=True).name != info["bdf"]:
@@ -241,8 +250,6 @@ def undo(root):
             "^" + re.escape(name) + r" disconnected\b", report, re.M
     ) and not re.search(r"^\S+ (connected|unknown)\b", report, re.M)):
         run("xrandr", "--output", name, "--off", "--fb", "1920x1080")
-    else:
-        print("Si la détection tarde, rebascule sur l'écran HDMI ou redémarre Batocera.")
 
 
 class ModeUnavailable(RuntimeError):
@@ -286,7 +293,6 @@ def apply(root, data, selection, source):
         raise RuntimeError("La sortie a changé avant activation.")
     info = dict(port=port, name=name, retained=output.enabled, digest=hashlib.sha256(data).hexdigest(),
                 managed=FORMAT, source=source, bdf=output.bdf)
-    print(f"EDID validé ({len(data)} octets). Essai de {name} en 1080p60.", flush=True)
     created = False
     try:
         with finish_writes():
@@ -306,9 +312,7 @@ def apply(root, data, selection, source):
                 break
             time.sleep(1)
         else:
-            summary = [line for line in report.splitlines()
-                       if line.startswith(name + " ") or line.lstrip().startswith("1920x1080 ")]
-            raise ModeUnavailable(f"Aucun mode 1080p60 annoncé par Xorg. {' '.join(summary)[:350]}")
+            raise ModeUnavailable(f"Aucun mode 1080p60 annoncé par Xorg sur {name}.")
         set_mode(output.path, name, report)
     except BaseException:
         if created:
@@ -356,11 +360,11 @@ def select_output(preferred=None):
 
 def maintain():
     """Reconcile only our own override. A real screen on another port takes priority."""
-    info = json.loads(private(STATE).read_text())
+    info = read_state()
     if info.get("managed") != FORMAT:
         adopt_legacy()
         info.update(managed=FORMAT, bdf=profile()[0]["bdf"], source="screen")
-        # Annotate the existing temporary test only after validating its ownership.
+        # Only label an older override after confirming ownership.
         with tempfile.TemporaryDirectory(dir=STATE.parent) as folder:
             staged = Path(folder) / STATE.name
             staged.write_text(json.dumps(info))

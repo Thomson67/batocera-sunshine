@@ -23,13 +23,13 @@ class InstallTest(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
         self.home = self.root / "system"
-        self.base = self.home / "sunshine-test"
+        self.base = self.home / "sunshine"
         self.service = self.home / "services/SUNSHINE"
-        self.log = self.base / "sunshine-service.log"
+        self.log = self.root / "run/captured-output"
         self.current = self.base / "current"
         self.src = self.root / "batocera-sunshine-main"
         for folder in ["run", "dev/dri", "bin", "system/.config/labwc", "system/services",
-                       "system/sunshine-test", "batocera-sunshine-main"]:
+                       "system/sunshine", "batocera-sunshine-main"]:
             (self.root / folder).mkdir(parents=True, exist_ok=True)
         for file in ("dev/uinput", "dev/uhid", "dev/fuse", "dev/dri/renderD128", "dev/dri/radeonsi_drv_video.so"):
             (self.root / file).touch()
@@ -73,6 +73,7 @@ cp "$FIXTURE/$f" "$2"''')
             script = script.replace("os.geteuid() != 0", "False").replace("EUID == 0", "1 == 1")
             script = script.replace(".is_socket()", ".is_file()").replace("[[ -S ", "[[ -f ")
             script = script.replace("os.uname().nodename", '"BATO-SALON"')
+            script = script.replace("OUTPUT = Path(os.devnull)", f"OUTPUT = Path({str(self.log)!r})")
             if not self.real_app:
                 script = script.replace('os.execv(SRC / APP, argv)',
                                         'Path(os.environ["FIXTURE"], "active-config").write_text(str(argv[1]))\n'
@@ -255,13 +256,15 @@ esac''')
         self.assertIn("https://10.1.2.3:48990/pin", self.run_cmd(self.service, "status"))
         self.assertEqual(json.loads((self.root / "app-args").read_text()), [
             "csrf_allowed_origins=https://proxy.local:444,https://bato-salon:48990,"
-            "https://10.1.2.3:48990,https://bato-salon.local:48990"])
+            "https://10.1.2.3:48990,https://bato-salon.local:48990",
+            f"log_path={self.root}/run/batocera-sunshine/sunshine.log"])
         self.assertEqual(config.read_bytes(), original)
         (self.base / "lan-origins.off").touch()
         self.run_cmd(self.service, "restart")
         self.wait_launch(3)
         self.assertNotIn("/pin", self.run_cmd(self.service, "status"))
-        self.assertEqual(json.loads((self.root / "app-args").read_text()), [])
+        self.assertEqual(json.loads((self.root / "app-args").read_text()),
+                         [f"log_path={self.root}/run/batocera-sunshine/sunshine.log"])
 
     def test_xorg_update_then_repair_legacy_tile(self):
         self.xorg()

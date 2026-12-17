@@ -108,6 +108,9 @@ def choose(outputs: list[Output], xrandr_report: str,
         # IDs are local to each GPU. Never guess between identical IDs or
         # disregard an explicit ID mismatch by falling back to name matching.
         if x.connector_id is not None and any(p.connector_id is not None for p in candidates):
+            if len({p.bdf for p in candidates}) > 1 and any(p.connector_id is None for p in candidates):
+                # Another GPU may have the same ID. Missing data cannot rule it out.
+                continue
             candidates = [p for p in candidates if p.connector_id == x.connector_id]
         else:
             if multi_gpu and preferred is None:

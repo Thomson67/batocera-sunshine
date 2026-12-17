@@ -1,5 +1,6 @@
 """Exercise the local-pad policy against a private sysfs tree, without root."""
 from contextlib import ExitStack
+import io
 import os
 from pathlib import Path
 import tempfile
@@ -94,6 +95,7 @@ class LocalPadsTest(unittest.TestCase):
         self.tick(3)
         self.assertEqual(self.writes, [("unbind", ident), ("bind", ident)])
         self.assertEqual(len(pads.scan()[1]), 1)
+        pads.log.assert_not_called()
 
     def test_explicit_udev_joystick_type_wins_over_key_bitmap(self):
         self.uhid()
@@ -151,6 +153,7 @@ class LocalPadsTest(unittest.TestCase):
         self.device(pads.VIRTUAL, "Sunshine (libvirtualhid) Xbox 360")
         self.uhid("0005:054C:0CE6.000F", "Wireless Controller", "libvirtualhid/uhid/054c:0ce6/3")
         self.uhid("0005:045E:028E.000C", XBOX, "aa:bb:cc:dd:ee:ff")
+        self.uhid("0005:045E:028E.000D", "Other (libvirtualhid) gamepad", "")
         self.tick(5)
         self.assertEqual(pads.scan()[0], [])
         self.assertEqual(self.writes, [])
@@ -216,6 +219,44 @@ class LocalPadsTest(unittest.TestCase):
         self.policy.restore()
         self.assertEqual(self.writes, [("unbind", REMOTE), ("bind", REMOTE)])
         self.assertFalse(self.policy.held)
+
+    def test_driver_error_reported_once_and_retry_does_not_delay_other_pad(self):
+        usb = self.device(self.root / "usb", "Local")
+        self.uhid()
+        self.tick(2)
+        usb.unlink()
+        with patch.object(pads.time, "monotonic", return_value=10) as clock:
+            with patch.object(pads.os, "write", side_effect=PermissionError()):
+                self.tick(3)
+                clock.return_value = 16
+                self.tick()
+            pads.log.assert_called_once()
+            other = "0005:045E:028E.000B"
+            self.uhid(other, phys=PHYS[:-1] + "2")
+            second = self.device(self.root / "usb", "Second pad")
+            self.tick(2)
+            second.unlink()
+            self.tick(3)
+            self.assertEqual(self.writes[-1], ("bind", other))
+            self.assertEqual(len(self.policy.held), 1)
+            clock.return_value = 22
+            self.tick()
+        self.assertEqual(self.writes[-1], ("bind", REMOTE))
+        self.assertFalse(self.policy.held)
+
+    def test_repeated_activation_is_quiet_and_status_remains_available(self):
+        self.device(self.root / "usb", "Local")
+        with pads.LOCK.open("w") as lock:
+            pads.fcntl.flock(lock, pads.fcntl.LOCK_EX)
+            print(1, file=lock, flush=True)
+            with patch.object(pads.signal, "signal"):
+                pads.watch(lambda: True)
+            with patch("sys.stdout", new_callable=io.StringIO) as out:
+                pads.status()
+        self.assertIn("Locales USB/Bluetooth · Local", out.getvalue())
+        self.assertIn("Surveillance active · manettes suspendues 1", out.getvalue())
+        self.assertFalse(self.writes)
+        pads.log.assert_not_called()
 
     def test_watcher_stops_with_bluetooth_pad_still_connected(self):
         self.uhid("0005:054C:0CE6.000F", "Wireless Controller", "aa:bb:cc:dd:ee:ff")

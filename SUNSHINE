@@ -1,4 +1,4 @@
 #!/bin/bash
 # Persistent Batocera entry point. All versioned logic lives in current/.
 set -eu
-exec python3 -IBu /userdata/system/sunshine-test/current/manager.py "$@"
+exec python3 -IBu /userdata/system/sunshine/current/manager.py "$@"
