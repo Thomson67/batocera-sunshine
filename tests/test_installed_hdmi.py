@@ -42,11 +42,12 @@ sys.exit("Simulated unavailable driver")
         f = self.xorg()
         original = (f.src / "install.sh").read_text()
         legacy = f.root / "old-install.sh"
-        legacy.write_text(original.replace(',\n         "tools/headless_x11.py", "tools/drm_outputs.py", "tools/fallback_edid.py")', ')'))
+        legacy.write_text(original.split(',\n         "tools/headless_x11.py"', 1)[0]
+                          + ')\nargs = ' + original.split('\nargs = ', 1)[1])
         self.assertNotEqual(original, legacy.read_text())
         f.run_cmd(legacy)
         f.wait_launch(1)
-        for name in manager.DISPLAY_TOOLS:
+        for name in manager.TOOLS:
             self.assertEqual((f.current / name).read_bytes(), (f.src / name).read_bytes())
         self.assertEqual(self.calls.read_text(), "auto\n")
         self.assertFalse((f.root / "boot/postshare.sh").exists())

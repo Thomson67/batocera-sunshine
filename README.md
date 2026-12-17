@@ -11,6 +11,8 @@ Diffuse EmulationStation et tes jeux vers Moonlight sur un autre PC. Depuis la *
 
 Projet communautaire indépendant de [Batocera](https://batocera.org/) et de [Sunshine](https://github.com/SunshineStream/Sunshine). Les essais sur machine ont porté sur la sortie labwc d’une Radeon RX 9070 XT et le maintien HDMI avec le profil réel d’un écran sur Radeon 780M. L’automatisation de la v4.2.0, y compris le premier démarrage sans écran, a été vérifiée en simulation.
 
+Depuis la **v4.3.0**, tu peux [donner la priorité aux manettes locales](#priorité-aux-manettes-locales) tout en utilisant Moonlight.
+
 ## Installation en une commande
 
 Sur **Batocera x86_64 43/44**, laisse démarrer la session graphique. L’écran peut rester éteint. Connecte-toi en SSH en root, puis colle cette ligne. Pour une mise à jour, quitte d’abord le jeu et la session Moonlight.
@@ -26,6 +28,22 @@ La même commande installe le service sur un deuxième PC ou migre la v3 sur le 
 3. Dans [Moonlight](https://moonlight-stream.org/), sélectionne ce PC ou ajoute son IP. Saisis le PIN dans Sunshine, puis ouvre **Desktop** ou ta vignette **BATOCERA**. Utilise **Ctrl + Alt + Maj + X** pour basculer entre fenêtre et plein écran dans Moonlight sur PC.
 
 Sur un nouveau PC, crée un nouvel appairage. Sur le même PC, l’installateur conserve les réglages de chaque profil ainsi que les identifiants, certificats et appairages Moonlight. Il n’envoie aucun de ces fichiers à GitHub. Si tu passes de Xorg à Wayland ou inversement, relance la commande d’installation dans la nouvelle session.
+
+### Priorité aux manettes locales
+
+Cette option est désactivée par défaut. Sur Xorg et Wayland, lance la commande suivante pour l’activer. Le service mémorise ce choix au redémarrage et lors des mises à jour.
+
+```bash
+/userdata/system/services/SUNSHINE pads on
+```
+
+Dès que Batocera détecte une manette locale USB ou Bluetooth, le service retire temporairement les manettes virtuelles Sunshine reconnues de la liste des joueurs. La dernière manette locale déconnectée, elles reviennent après environ deux secondes. Le flux, le clavier et la souris restent disponibles. Le service laisse les affectations d’EmulationStation intactes.
+
+- Vérifie les manettes détectées et la surveillance avec `/userdata/system/services/SUNSHINE pads status`.
+- Pour jouer simultanément avec des manettes locales et distantes, utilise `/userdata/system/services/SUNSHINE pads off`. Le changement s’applique sans relancer Sunshine.
+- Choisis tes manettes depuis le menu avant d’ouvrir un jeu ou une Toolbox. Certains jeux ne relisent la liste des joueurs qu’au lancement. Un récepteur USB peut rester déclaré comme manette après son extinction. Si le service le compte toujours, débranche le récepteur ou utilise `pads off`.
+
+La priorité a été validée avec une 8BitDo Ultimate 2C et le profil Xbox Series de Sunshine. Seuls les périphériques UHID portant à la fois le nom `Sunshine (libvirtualhid)` et le chemin `libvirtualhid/uhid/` sont détachés de leur pilote. Les profils uinput et ceux qui ne portent pas ces deux marqueurs restent disponibles. Si une manette distante ne revient pas, ferme la session de jeu Moonlight puis reconnecte-toi.
 
 ### Utilisation sans écran
 
@@ -165,7 +183,7 @@ PATH="$PATH:/userdata/system/sunshine-test/current/bin" XDG_RUNTIME_DIR=/run WAY
 
 Sous Wayland, Batocera peut régénérer `rc.xml` au démarrage. Le service attend labwc, restaure les raccourcis **Ctrl + Alt + F11** (créer) et **Ctrl + Alt + F12** (supprimer), puis vérifie la stabilité de l’écran virtuel `SUNSHINE`. Un raccourci en conflit bloque l’ajout. Consulte le journal en cas d’échec. La désinstallation laisse l’écran virtuel actif jusqu’à sa suppression manuelle ou au redémarrage du compositeur.
 
-Le mode virtuel ne maintient pas la connexion HDMI physique du projecteur. La fluidité dépend aussi du réseau et de l’affichage du client. L’ordre des manettes reste celui d’EmulationStation.
+Le mode virtuel ne maintient pas la connexion HDMI physique du projecteur. La fluidité dépend aussi du réseau et de l’affichage du client. EmulationStation détermine l’ordre des manettes qui restent visibles.
 
 ## English quick start
 
@@ -174,6 +192,8 @@ On **Batocera 43/44 x86_64**, let the graphics session start and run the [one-li
 The installer fetches the latest stable Sunshine AppImage, checks its SHA-256, enables the service and starts it in the background. The same command works with the monitor off. Under Wayland, the service creates and monitors a virtual 1080p60 labwc output. New configurations allow Sunshine to choose the encoder. Missing `wtype` and `wlr-randr` tools are installed locally only for Wayland. Both profiles need FUSE and a filesystem supporting symlinks. Existing settings and pairings are preserved. Open `https://YOUR-BATOCERA-IP:47990` to create credentials and pair Moonlight.
 
 The AppImage may require `libwayland-client.so.0` even on Xorg. Starting with v4.1.1, the installer handles known missing libraries using SHA-256-verified Debian packages. Private copies stay inside each release. System libraries remain untouched.
+
+Since v4.3.0, run `/userdata/system/services/SUNSHINE pads on` to give local USB and Bluetooth gamepads priority. This opt-in setting persists across restarts and updates. While any local gamepad is present, the service temporarily detaches supported Sunshine UHID gamepads, including Xbox Series. It restores them after the last local pad disconnects. Check detection with `pads status` or switch back to mixed play with `pads off`. Some games only detect players at launch.
 
 Since v4.2.0, Xorg automatically learns an attached display’s EDID locally. If no screen is detected, it tries the saved EDID on the matching GPU and connector or a generated 1080p60 profile, even on first boot. This requires a compatible HDMI or DP port, a DRM driver supporting overrides and access to `debugfs`. Hotplug changes are handled outside games. A screen reconnected on the same forced port may retain the virtual mode. Run `/userdata/system/services/SUNSHINE hdmi off` to release it and remove the saved profile. Use `hdmi on` to re-enable automatic detection.
 
