@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess as sp
 import tarfile
@@ -61,9 +62,10 @@ cp "$FIXTURE/$f" "$2"''')
             script = (ROOT / name).read_text().replace("/userdata/system", str(self.home))
             script = script.replace('"/run', f'"{self.root}/run').replace('"/dev', f'"{self.root}/dev')
             script = script.replace("/usr/lib64/dri", str(self.root / "dev/dri"))
+            script = script.replace("/var/lib/.Xauthority", str(self.root / "Xauthority"))
             script = script.replace("os.geteuid() != 0", "False").replace("EUID == 0", "1 == 1")
             script = script.replace(".is_socket()", ".is_file()").replace("[[ -S ", "[[ -f ")
-            script = script.replace('exec "$APP" "$CONF"', 'exec /bin/sleep 120')
+            script = script.replace('exec "$APP" "$CONF"', 'echo "$CONF" > "$FIXTURE/active-config"\nexec /bin/sleep 120')
             (self.src / name).write_text(script)
         self.snapshot()
         self.release("v2026.914.233613")
@@ -104,6 +106,72 @@ cp "$FIXTURE/$f" "$2"''')
                 return
             time.sleep(.05)
         self.fail(self.log.read_text())
+
+    def xorg(self):
+        for tool in ("wlr-randr", "wtype", "labwc"):
+            (self.root / "bin" / tool).unlink()
+        (self.root / "run/wayland-0").unlink()
+        shutil.rmtree(self.root / "dev/dri")
+        (self.root / "Xauthority").touch()
+        self.env.update(DISPLAY="localhost:10.0", WAYLAND_DISPLAY="wayland-0",
+                        XAUTHORITY="/unused/ssh-auth")
+        self.command("pgrep", r'''
+case "$*" in
+    "-x Xorg|X") exit 0 ;;
+    "-o -f "*) echo 99999999 ;;
+    *) exit 1 ;;
+esac''')
+        self.command("getLocalXDisplay", "echo :2")
+        self.command("xrandr", r'''
+[[ "$*" == "--query" && $DISPLAY == :2 && $XAUTHORITY == "$FIXTURE/Xauthority" ]]
+[[ -z ${WAYLAND_DISPLAY+x} && $XDG_SESSION_TYPE == x11 ]]
+echo "HDMI-1 connected primary 1920x1080+0+0"''')
+
+    def test_xorg_install_update_restart(self):
+        self.xorg()
+        wayland = self.base / "sunshine.conf"
+        wayland.write_bytes(b"capture = wlr\noutput_name = SUNSHINE\n")
+        rc = self.home / ".config/labwc/rc.xml"
+        rc.write_bytes(b"unchanged")
+        self.assertIn("Xorg accessible sur :2", self.run_cmd(self.src / "install.sh"))
+        self.wait_launch(1)
+        config = self.base / "sunshine-x11.conf"
+        self.assertIn("capture = x11", config.read_text())
+        self.assertNotIn("output_name", config.read_text())
+        self.assertNotIn("encoder", config.read_text())
+        self.assertIn("Capture x11", self.run_cmd(self.service, "status"))
+        self.assertFalse((self.current / "bin").exists())
+        config.write_bytes(b"capture = x11\nlocale = en\n")
+        self.run_cmd(self.service, "update")
+        self.release("v2026.915.3")
+        (self.base / "last-check").unlink()
+        self.run_cmd(self.service, "restart")
+        self.wait_launch(2)
+        self.assertIn("v2026.915.3", self.run_cmd(self.service, "status"))
+        self.assertEqual(config.read_bytes(), b"capture = x11\nlocale = en\n")
+        self.assertEqual((self.root / "active-config").read_text().strip(), str(config))
+        self.assertEqual(rc.read_bytes(), b"unchanged")
+        self.assertEqual(wayland.read_bytes(), b"capture = wlr\noutput_name = SUNSHINE\n")
+
+    def test_xorg_prefers_es_environment(self):
+        self.xorg()
+        process = sp.Popen(["/bin/sleep", "60"], env=dict(self.env, DISPLAY=":7.0", XAUTHORITY="/es/auth"))
+        self.addCleanup(process.wait)
+        self.addCleanup(process.terminate)
+        self.command("pgrep", f'[[ "$*" != "-x labwc" ]] || exit 1\necho {process.pid}')
+        self.command("xrandr", '[[ $DISPLAY == :7.0 && $XAUTHORITY == /es/auth && -z ${WAYLAND_DISPLAY+x} ]]')
+        self.run_cmd(self.src / "install.sh")
+        self.wait_launch(1)
+        self.assertIn("Xorg, DISPLAY=:7.0", self.log.read_text())
+
+    def test_xorg_rejects_inaccessible_server_and_xwayland(self):
+        self.xorg()
+        self.command("xrandr", "echo 'Cannot open display' >&2\nexit 1")
+        self.assertIn("Cannot open display", self.run_cmd(self.src / "install.sh", fail=True))
+        self.command("pgrep", '[[ "$*" == "-x Xwayland" ]]')
+        self.assertIn("Aucune session", self.run_cmd(self.src / "install.sh", fail=True))
+        self.assertFalse(self.service.exists())
+        self.assertFalse(self.current.exists())
 
     def test_install_update_and_rollback(self):
         self.run_cmd(self.src / "install.sh")
@@ -152,7 +220,7 @@ cp "$FIXTURE/$f" "$2"''')
         self.assertFalse((self.base / "sunshine-service.pid").exists())
         self.release("v2026.916.2")
         manager = self.src / "manager.py"
-        manager.write_text(manager.read_text().replace('VERSION = "4.0.0"', 'VERSION = "4.0.1"'))
+        manager.write_text(re.sub(r'^VERSION = ".+"$', 'VERSION = "99.0.1"', manager.read_text(), flags=re.M))
         self.snapshot()
         (self.base / "last-check").unlink()
         self.run_cmd(self.service, "restart")
@@ -161,7 +229,7 @@ cp "$FIXTURE/$f" "$2"''')
         self.run_cmd(self.service, "auto", "on")
         self.run_cmd(self.service, "restart")
         self.wait_launch(3)
-        self.assertIn("4.0.1 | Sunshine v2026.916.2", self.run_cmd(self.service, "status"))
+        self.assertIn("99.0.1 | Sunshine v2026.916.2", self.run_cmd(self.service, "status"))
         (self.root / "offline").touch()
         self.run_cmd(self.service, "restart")
         self.wait_launch(4)

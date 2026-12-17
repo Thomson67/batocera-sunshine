@@ -18,7 +18,7 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import assets
 
-VERSION = "4.0.0"
+VERSION = "4.1.0"
 FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh")
 HOME = Path("/userdata/system")
 BASE = HOME / "sunshine-test"
@@ -26,20 +26,103 @@ SERVICE = HOME / "services/SUNSHINE"
 CURRENT, PREVIOUS = BASE / "current", BASE / "previous"
 RELEASES = BASE / "releases"
 CONF = BASE / "sunshine.conf"
+X11_CONF = BASE / "sunshine-x11.conf"
 LOG = BASE / "sunshine-service.log"
 PID = Path("/run/batocera-sunshine.pid")
 OFF, LAST = BASE / "auto.off", BASE / "last-check"
 APP = "sunshine.AppImage"
+VA_DIRS = ("/usr/lib64/dri", "/usr/lib/dri", "/usr/lib/va")
 
 
-def environment():
-    driver = next((p for p in ("/usr/lib64/dri", "/usr/lib/dri", "/usr/lib/va")
+def backend(folder):
+    # v4.0 installations only supported labwc.
+    return metadata(folder).get("backend", "wlr")
+
+
+def is_running(pattern):
+    return sp.run(["pgrep", "-x", pattern], stdout=sp.DEVNULL).returncode == 0
+
+
+def detect_backend():
+    if is_running("labwc"):
+        if not (Path("/run/wayland-0").is_socket() and (HOME / ".config/labwc/rc.xml").is_file()):
+            raise RuntimeError("Attends que la session Wayland/labwc soit prête.")
+        return "wlr"
+    # An Xwayland compatibility server is not a native Xorg session.
+    if is_running("Xorg|X"):
+        return "x11"
+    raise RuntimeError("Aucune session Xorg ou labwc détectée. Attends le menu EmulationStation.")
+
+
+def environment(mode):
+    env = dict(os.environ, HOME=str(HOME), XDG_CONFIG_HOME=str(HOME / ".config"),
+               XDG_RUNTIME_DIR="/run")
+    if mode == "x11":
+        env.pop("WAYLAND_DISPLAY", None)
+        env.pop("DISPLAY", None)  # never use an SSH-forwarded display
+        env.pop("XAUTHORITY", None)
+        env["XDG_SESSION_TYPE"] = "x11"
+        drivers = [p for p in VA_DIRS if any(Path(p).glob("*_drv_video.so"))]
+        if drivers:
+            env.setdefault("LIBVA_DRIVERS_PATH", os.pathsep.join(drivers))
+        return env
+    driver = next((p for p in VA_DIRS
                    if (Path(p) / "radeonsi_drv_video.so").is_file()), None)
     if not driver:
         raise RuntimeError("Pilote AMD VA-API radeonsi absent de Batocera.")
-    return dict(os.environ, HOME=str(HOME), XDG_CONFIG_HOME=str(HOME / ".config"),
-                XDG_RUNTIME_DIR="/run", WAYLAND_DISPLAY="wayland-0",
-                LIBVA_DRIVER_NAME="radeonsi", LIBVA_DRIVERS_PATH=driver)
+    return dict(env, WAYLAND_DISPLAY="wayland-0", LIBVA_DRIVER_NAME="radeonsi",
+                LIBVA_DRIVERS_PATH=driver)
+
+
+def x11_environment(env, pid):
+    """Use only the two display variables from ES, never its entire environment."""
+    session = env.copy()
+    try:
+        entries = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        entries = ()
+    for entry in entries:
+        if entry.startswith(b"DISPLAY=") and re.fullmatch(rb":[0-9]+(?:\.[0-9]+)?", entry[8:]):
+            session["DISPLAY"] = entry[8:].decode()
+        if entry.startswith(b"XAUTHORITY=/"):
+            session["XAUTHORITY"] = os.fsdecode(entry.split(b"=", 1)[1])
+    if "DISPLAY" not in session and shutil.which("getLocalXDisplay"):
+        name = sp.run(["getLocalXDisplay"], capture_output=True, text=True,
+                      timeout=5).stdout.strip()
+        if re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", name):
+            session["DISPLAY"] = name
+    session.setdefault("DISPLAY", ":0")
+    for path in (Path("/var/lib/.Xauthority"), HOME / ".Xauthority"):
+        if path.is_file():
+            session.setdefault("XAUTHORITY", str(path))
+            break
+    return session
+
+
+def x11_session(env, wait=False):
+    """Find the local ES session and check access without changing the X server."""
+    deadline = time.monotonic() + (180 if wait else 0)
+    reason = "EmulationStation n'est pas encore lancé"
+    while True:
+        pid = sp.run(["pgrep", "-o", "-f", r"(^|/)emulationstation( |$)"],
+                     capture_output=True, text=True).stdout.strip()
+        if pid.isdecimal() and is_running("Xorg|X"):
+            session = x11_environment(env, pid)
+            try:
+                query = sp.run(["xrandr", "--query"], env=session, capture_output=True,
+                               timeout=5, text=True, errors="replace")
+                if query.returncode == 0:
+                    print(f"Xorg accessible sur {session['DISPLAY']}. Capture X11.")
+                    for line in query.stdout.splitlines():
+                        if " connected " in line:
+                            print(line)
+                    return session
+                reason = f"xrandr sur {session['DISPLAY']} : {query.stderr.strip()[:300]}"
+            except sp.TimeoutExpired:
+                reason = "xrandr ne répond pas"
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Session Xorg inaccessible. {reason}")
+        time.sleep(2)
 
 
 def ensure_devices():
@@ -52,21 +135,25 @@ def ensure_devices():
 def preflight(boot):
     if os.uname().machine != "x86_64":
         raise RuntimeError("Batocera x86_64 requis.")
-    required = ("bash", "awk", "sleep", "dirname", "curl", "python3", "pgrep",
-                "labwc", "batocera-services")
+    required = ("bash", "awk", "sleep", "dirname", "curl", "python3", "pgrep", "batocera-services")
     missing = [cmd for cmd in required if not shutil.which(cmd)]
     if missing:
         raise RuntimeError("Composants système absents : " + ", ".join(missing))
-    if not boot and not (Path("/run/wayland-0").is_socket()
-                         and (HOME / ".config/labwc/rc.xml").is_file()
-                         and sp.run(["pgrep", "-x", "labwc"], stdout=sp.DEVNULL).returncode == 0):
-        raise RuntimeError("Démarre EmulationStation sous Wayland/labwc avant l'installation.")
+    # S99userservices may start before either display server or ES is ready.
+    mode = backend(CURRENT) if boot else detect_backend()
+    if mode == "x11" and not shutil.which("xrandr"):
+        raise RuntimeError("xrandr est absent de cette image Xorg de Batocera.")
+    env = environment(mode)
+    if mode == "x11" and not boot:
+        env = x11_session(env)
     ensure_devices()
     if not Path("/dev/uinput").exists():
         raise RuntimeError("Périphérique /dev/uinput manquant.")
     if not Path("/dev/uhid").exists():
         print("Attention, /dev/uhid absent. La manette virtuelle peut être indisponible.")
-    env = environment()
+    if mode == "x11":
+        # Sunshine probes the installed encoders. X11 also works with software encoding.
+        return mode, env
     devices = sorted(Path("/dev/dri").glob("renderD*"))
     if not devices:
         raise RuntimeError("Aucun périphérique de rendu DRM.")
@@ -79,7 +166,7 @@ def preflight(boot):
                 break
         else:
             raise RuntimeError("vainfo ne détecte aucun encodeur H.264 AMD VA-API.")
-    return env
+    return mode, env
 
 
 def validate_app(app, tmp, env):
@@ -106,7 +193,7 @@ def metadata(folder):
     return json.loads((folder / "version.json").read_bytes()) if folder else {}
 
 
-def prepare(tmp, old, local, env, check=False):
+def prepare(tmp, old, local, mode, env, check=False):
     """Build a complete candidate on the same filesystem without touching the service."""
     previous = metadata(old)
     if previous and version(previous["integration"]) > version(VERSION):
@@ -120,7 +207,7 @@ def prepare(tmp, old, local, env, check=False):
         tag = previous.get("tag", "local")
         if tag != "local" and version(remote["tag"]) < version(tag):
             raise ValueError("Version de Sunshine plus ancienne que celle installée.")
-    info = {"integration": VERSION, "tag": remote["tag"], "sha256": remote["sha256"]}
+    info = {"integration": VERSION, "tag": remote["tag"], "sha256": remote["sha256"], "backend": mode}
     print(f"Version proposée : service {VERSION}, Sunshine {info['tag']}.")
     reusable = source.is_file() and assets.sha(source) == info["sha256"]
     unchanged = (old and reusable and info == previous and os.access(old / APP, os.X_OK)
@@ -131,11 +218,13 @@ def prepare(tmp, old, local, env, check=False):
         return
     new = tmp / "candidate"
     new.mkdir()
-    assets.tools(new, old)
+    tools = ("wtype", "wlr-randr") if mode == "wlr" else ()
+    if tools:
+        assets.tools(new, old)
     if unchanged and all(shutil.which(f) or (
             (old / "bin" / f).is_file() and os.access(old / "bin" / f, os.X_OK)
             and assets.sha(old / "bin" / f) == assets.sha(new / "bin" / f))
-            for f in ("wtype", "wlr-randr")):
+            for f in tools):
         print("Déjà à jour.")
         return
     for name in FILES:
@@ -194,7 +283,8 @@ def start():
     if running():
         print("Service déjà lancé.")
         return
-    if not CONF.is_file() or not (CURRENT / APP).is_file():
+    config = X11_CONF if backend(CURRENT) == "x11" else CONF
+    if not config.is_file() or not (CURRENT / APP).is_file():
         raise RuntimeError("Installation incomplète. Relance install.sh.")
     with LOG.open("ab") as log:
         proc = sp.Popen([sys.executable, "-IBu", CURRENT / "manager.py", "_boot"],
@@ -309,9 +399,15 @@ def activate(tmp, candidate, old, action, no_auto):
     if candidate:
         release = RELEASES / f"build-{time.time_ns()}"
         candidate.rename(release)
-    if installing and not CONF.exists():
-        shutil.copyfile(release / "sunshine.conf.example", tmp / "config")
-        os.replace(tmp / "config", CONF)
+    config = X11_CONF if backend(release) == "x11" else CONF
+    if not config.exists():
+        if config == X11_CONF:
+            # Leave encoder, output and server name to Sunshine on this host.
+            (tmp / "config").write_text("capture = x11\nlocale = fr\nupnp = disabled\n"
+                                        "min_log_level = info\nsystem_tray = disabled\n")
+        else:
+            shutil.copyfile(release / "sunshine.conf.example", tmp / "config")
+        os.replace(tmp / "config", config)
     if candidate and was_running:
         stop()
     backup = None
@@ -353,7 +449,7 @@ def deploy(action, local=None, no_auto=False):
     background = action == "_auto-update"
     if background and OFF.exists():
         return
-    env = preflight(background)
+    mode, env = preflight(background)
     BASE.mkdir(exist_ok=True)
     RELEASES.mkdir(exist_ok=True)
     with lock("update.lock"), tempfile.TemporaryDirectory(dir=BASE, prefix=".stage-") as work:
@@ -364,7 +460,7 @@ def deploy(action, local=None, no_auto=False):
         old = CURRENT.resolve() if CURRENT.is_dir() else None
         if not old and action != "install":
             raise RuntimeError("Installe d'abord le service.")
-        candidate = prepare(Path(work), old, local, env, check=action == "_check")
+        candidate = prepare(Path(work), old, local, mode, env, check=action == "_check")
         if action == "_check":
             return
         with lock("service.lock"):
@@ -406,9 +502,13 @@ def main():
         boot()
     elif cmd == "_launch":
         ensure_devices()
-        env = environment()
-        env["PATH"] += os.pathsep + str(SRC / "bin")
-        os.execvpe("bash", ["bash", SRC / "worker.sh"], env)
+        mode = backend(SRC)
+        env = environment(mode)
+        if mode == "x11":
+            env = x11_session(env, wait=True)
+        else:
+            env["PATH"] += os.pathsep + str(SRC / "bin")
+        os.execvpe("bash", ["bash", SRC / "worker.sh", mode], env)
     elif cmd in ("start", "stop", "restart"):
         with lock("service.lock"):
             if cmd != "start":
@@ -421,7 +521,7 @@ def main():
     elif cmd == "status":
         info = metadata(CURRENT)
         print(f"Service {info['integration']} | Sunshine {info['tag']} | "
-              f"Auto {'off' if OFF.exists() else 'on'} | PID {running() or 'inactif'}")
+              f"Auto {'off' if OFF.exists() else 'on'} | Capture {backend(CURRENT)} | PID {running() or 'inactif'}")
         print(f"Journal : {LOG}")
     elif cmd == "rollback":
         with lock("update.lock"), lock("service.lock"):
