@@ -65,6 +65,7 @@ class ProbeTest(unittest.TestCase):
 class PrivateRuntimeTest(unittest.TestCase):
     def test_missing_library_resolved_for_probe_and_service(self):
         fixture = test_install.InstallTest()
+        fixture.real_app = True
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         fixture.xorg()
@@ -81,7 +82,11 @@ class PrivateRuntimeTest(unittest.TestCase):
 #include <unistd.h>
 extern int fixture(void);
 int main(int argc, char **argv) {
-    if (argc != 2 || fixture() != 42 || chdir(getenv("FIXTURE"))) return 1;
+    if (argc < 2 || fixture() != 42 || chdir(getenv("FIXTURE"))) return 1;
+    if (strcmp(argv[1], "--version") == 0) {
+        if (argc != 2) return 1;
+    } else if (argc != 3 || strcmp(argv[2], "csrf_allowed_origins=https://192.168.10.42:47990,"
+                                  "https://bato-salon:47990,https://bato-salon.local:47990")) return 1;
     FILE *f = fopen("calls", "a");
     if (!f) return 1;
     fprintf(f, "%s\n", argv[1]);
@@ -111,8 +116,6 @@ int main(int argc, char **argv) {
         curl = root / "bin/curl"
         match = "  */pool/main/w/wayland/example.deb*) f=example.deb ;;"
         curl.write_text(curl.read_text().replace("  *) exit 99", match + "\n  *) exit 99"))
-        worker = fixture.src / "worker.sh"
-        worker.write_text(worker.read_text().replace("exec /bin/sleep 120", 'exec "$APP" "$CONF"'))
         fixture.snapshot()
         fixture.release("v2026.914.233613", app)
         fixture.run_cmd(fixture.src / "install.sh")

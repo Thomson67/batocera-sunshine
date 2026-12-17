@@ -24,10 +24,18 @@ f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Thomson67/batocera-s
 La même commande installe le service sur un deuxième PC ou migre la v3 sur le premier. Aucun clonage Git, transfert d’AppImage ou redémarrage du PC n’est nécessaire. Le service démarre en arrière-plan et se relancera avec Batocera.
 
 1. Consulte `/userdata/system/services/SUNSHINE status`. La mention `Capture x11` indique Xorg et `Capture wlr` indique Wayland. Le PID correspond au processus de démarrage, qui peut encore préparer le serveur web.
-2. Sur Windows, ouvre `https://IP-DE-BATOCERA:47990` en remplaçant `IP-DE-BATOCERA` par l’adresse de ce PC. Sur une installation neuve, crée tes identifiants Sunshine.
-3. Dans [Moonlight](https://moonlight-stream.org/), sélectionne ce PC ou ajoute son IP. Saisis le PIN dans Sunshine, puis ouvre **Desktop**. Utilise **Ctrl + Alt + Maj + X** pour basculer entre fenêtre et plein écran dans Moonlight sur PC.
+2. Sur Windows, ouvre le lien d’appairage en `https://` affiché par `status`. Privilégie celui avec l’IP locale de Batocera. Si le service vient de démarrer, attends quelques secondes puis relance `status`. Sur une installation neuve, crée tes identifiants Sunshine.
+3. Dans [Moonlight](https://moonlight-stream.org/), sélectionne ce PC ou ajoute son IP. Saisis le PIN dans Sunshine, puis ouvre **Desktop** ou ta vignette **BATOCERA**. Utilise **Ctrl + Alt + Maj + X** pour basculer entre fenêtre et plein écran dans Moonlight sur PC.
 
 Sur un nouveau PC, crée un nouvel appairage. Sur le même PC, l’installateur conserve les réglages de chaque profil ainsi que les identifiants, certificats et appairages Moonlight. Il n’envoie aucun de ces fichiers à GitHub. Si tu passes de Xorg à Wayland ou inversement, relance la commande d’installation dans la nouvelle session.
+
+### Appairage et protection CSRF
+
+Depuis la v4.1.2, le service ajoute à `csrf_allowed_origins` les adresses HTTPS locales de Batocera à chaque démarrage, sous Xorg et Wayland. Il utilise les IPv4 privées détectées sur les interfaces actives, le nom d’hôte simple et sa forme `.local`, avec le port de l’interface web (47990 par défaut). Les liens par nom dépendent de la résolution de noms sur ton réseau.
+
+Le service transmet ces adresses à Sunshine en mémoire. Il conserve les origines HTTPS configurées à la main et ne réécrit pas le fichier de configuration. Après un changement d’IP, de port ou d’origines, lance `batocera-services restart SUNSHINE` puis `/userdata/system/services/SUNSHINE status`. Les adresses de proxy restent à configurer manuellement.
+
+Réserve cette fonction à un réseau local de confiance. La protection CSRF reste active et le service respecte `origin_web_ui_allowed = pc`. Pour désactiver les ajouts automatiques, lance `touch /userdata/system/sunshine-test/lan-origins.off` puis redémarre le service. Supprime ce fichier et redémarre le service pour les réactiver.
 
 ## Mises à jour
 
@@ -35,9 +43,10 @@ Sur un nouveau PC, crée un nouvel appairage. Sur le même PC, l’installateur 
 
 | Action | Commande SSH |
 | --- | --- |
-| Afficher les versions, le PID et le réglage automatique | `/userdata/system/services/SUNSHINE status` |
+| Afficher les versions, le PID, le réglage automatique et les liens d’appairage | `/userdata/system/services/SUNSHINE status` |
 | Chercher les mises à jour sans les installer | `/userdata/system/services/SUNSHINE check` |
 | Mettre à jour maintenant | `/userdata/system/services/SUNSHINE update` |
+| Réparer l’ancienne vignette BATOCERA qui force HDMI-1 en 1080p | `/userdata/system/services/SUNSHINE repair-batocera` |
 | Désactiver les vérifications automatiques | `/userdata/system/services/SUNSHINE auto off` |
 | Les réactiver | `/userdata/system/services/SUNSHINE auto on` |
 | Revenir à la version précédente et suspendre les mises à jour automatiques | `/userdata/system/services/SUNSHINE rollback` |
@@ -72,6 +81,20 @@ batocera-services list user | grep SUNSHINE
 tail -60 /userdata/system/sunshine-test/sunshine-service.log
 ```
 
+### Moonlight affiche « Failed to start the specified application (Error 0) »
+
+Si le journal indique que `xrandr --output HDMI-1 --mode 1920x1080` échoue avec le code 1 à l’ouverture de **BATOCERA**, quitte le flux puis lance cette ligne sur une installation v4.
+
+```bash
+S=/userdata/system/services/SUNSHINE && "$S" update && "$S" repair-batocera
+```
+
+La mise à jour seule conserve tes applications. La commande `repair-batocera` sauvegarde `apps.json` et retire uniquement la paire de commandes `do` et `undo` qui imposent toutes deux ce mode à la vignette **BATOCERA**. Elle retire aussi la référence à l’ancienne icône `/userdata/system/pro/sunshine/extras/batocera.png` si le fichier manque. Moonlight peut alors afficher une icône générique.
+
+La réparation redémarre Sunshine s’il était actif. Attends quelques secondes puis rouvre **BATOCERA** dans Moonlight. Les autres applications, les commandes différentes et les appairages restent en place. La commande refuse de modifier une liste externe ou une vignette ambiguë.
+
+### Écran et fichiers
+
 Pour contrôler l’écran virtuel, sous Wayland uniquement, lance cette commande.
 
 ```bash
@@ -89,6 +112,7 @@ PATH="$PATH:/userdata/system/sunshine-test/current/bin" XDG_RUNTIME_DIR=/run WAY
 | `/userdata/system/sunshine-test/current/packages/` | Paquets des bibliothèques, vérifiés à chaque réutilisation |
 | `/userdata/system/sunshine-test/previous/` | Version précédente après mise à jour |
 | `/userdata/system/sunshine-test/service-backups/` | Sauvegarde de l’ancien lanceur, hors du dossier des services |
+| `/userdata/system/sunshine-test/app-backups/` | Copie de `apps.json` avant réparation de la vignette BATOCERA |
 | `/userdata/system/.config/labwc/rc.xml.bak-sunshine-service` | Copie de la configuration labwc avant insertion des raccourcis |
 
 Sous Wayland, Batocera peut régénérer `rc.xml` au démarrage. Le service attend labwc et EmulationStation, restaure les raccourcis **Ctrl + Alt + F11** (créer) et **Ctrl + Alt + F12** (supprimer), puis vérifie la stabilité de l’écran virtuel `SUNSHINE`. Un raccourci en conflit bloque l’ajout. Consulte le journal en cas d’échec. La désinstallation laisse l’écran virtuel actif jusqu’à sa suppression manuelle ou au redémarrage du compositeur.
@@ -102,6 +126,10 @@ For **Batocera 43/44 x86_64**, wait for EmulationStation, then run the [one-line
 The installer fetches the latest stable Sunshine AppImage, checks its SHA-256, enables the service and starts it in the background. Xorg uses `xrandr` and captures the existing desktop, so HDMI disconnection can affect streaming. Wayland uses labwc and AMD VA-API with a virtual 1080p60 display. Missing `wtype` and `wlr-randr` tools are installed locally only for Wayland. Both profiles need FUSE and a filesystem supporting symlinks. Existing settings and pairings are preserved. Open `https://YOUR-BATOCERA-IP:47990` to create credentials and pair Moonlight.
 
 The AppImage may require `libwayland-client.so.0` even on Xorg. Starting with v4.1.1, the installer handles known missing libraries using SHA-256-verified Debian packages. Private copies stay inside each release. System libraries remain untouched.
+
+Starting with v4.1.2, `/userdata/system/services/SUNSHINE status` shows local HTTPS pairing links. The service combines the host’s private LAN addresses and local names with configured CSRF origins at startup. Restart the service after an address change. On an untrusted network, create `/userdata/system/sunshine-test/lan-origins.off` and restart the service to opt out.
+
+If a legacy **BATOCERA** tile fails because its startup and exit commands both force HDMI-1 to 1920×1080 with `xrandr`, run `/userdata/system/services/SUNSHINE repair-batocera` after updating. This optional command backs up `apps.json`, removes that command pair and a missing legacy icon reference, and restarts the service if active.
 
 Automatic updates run at service start at most once every 24 hours. Updates trust and execute this repository’s `main` branch as root. To opt out during installation use `bash "$f" --no-auto` instead of `bash "$f"`. Run `/userdata/system/services/SUNSHINE` with `status`, `check`, `update`, `auto off`, `auto on`, `rollback` or `uninstall`. Manual updates restart a running service if something changed. Rollback pauses automatic updates. Configuration and pairing data stay in place.
 

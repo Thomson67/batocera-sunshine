@@ -16,6 +16,8 @@ APP = "sunshine.AppImage"
 
 
 class InstallTest(unittest.TestCase):
+    real_app = False
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
@@ -45,6 +47,8 @@ esac
 while [[ $1 != --output && $1 != -o ]]; do shift; done
 cp "$FIXTURE/$f" "$2"''')
         self.command("batocera-services", 'echo "$*" >> "$FIXTURE/services.log"')
+        self.command("ip", '''echo '2: eth0: <BROADCAST,UP,LOWER_UP> mtu 1500 state UP
+    inet 192.168.10.42/24 brd 192.168.10.255 scope global dynamic eth0' ''')
         self.command("vainfo", 'echo "VAProfileH264High : VAEntrypointEncSlice"')
         self.command("pgrep", '[[ "$1" != -o ]]')
         self.command("wlr-randr", '''echo 'SUNSHINE "Headless output 2"
@@ -65,7 +69,12 @@ cp "$FIXTURE/$f" "$2"''')
             script = script.replace("/var/lib/.Xauthority", str(self.root / "Xauthority"))
             script = script.replace("os.geteuid() != 0", "False").replace("EUID == 0", "1 == 1")
             script = script.replace(".is_socket()", ".is_file()").replace("[[ -S ", "[[ -f ")
-            script = script.replace('exec "$APP" "$CONF"', 'echo "$CONF" > "$FIXTURE/active-config"\nexec /bin/sleep 120')
+            script = script.replace("os.uname().nodename", '"BATO-SALON"')
+            if not self.real_app:
+                script = script.replace('os.execv(SRC / APP, argv)',
+                                        'Path(os.environ["FIXTURE"], "active-config").write_text(str(argv[1]))\n'
+                                        '    Path(os.environ["FIXTURE"], "app-args").write_text(json.dumps(argv[2:]))\n'
+                                        '    os.execl("/bin/sleep", "sleep", "120")')
             (self.src / name).write_text(script)
         self.snapshot()
         self.release("v2026.914.233613")
@@ -173,11 +182,118 @@ echo "HDMI-1 connected primary 1920x1080+0+0"''')
         self.assertFalse(self.service.exists())
         self.assertFalse(self.current.exists())
 
+    def test_existing_xorg_custom_port_and_dhcp_change(self):
+        self.xorg()
+        config = self.base / "sunshine-x11.conf"
+        original = (b"capture = x11\nport = 48989\n"
+                    b"csrf_allowed_origins = https://proxy.local:444, https://bato-salon:48990\n")
+        config.write_bytes(original)
+        self.run_cmd(self.src / "install.sh")
+        self.wait_launch(1)
+        status = self.run_cmd(self.service, "status")
+        self.assertIn("https://192.168.10.42:48990/pin", status)
+        self.assertIn("https://bato-salon:48990/pin", status)
+        self.assertNotIn("proxy.local", status)
+        self.command("ip", '''echo '3: wlan0: <BROADCAST,UP,LOWER_UP> mtu 1500 state UP
+    inet 10.1.2.3/24 scope global dynamic wlan0' ''')
+        self.run_cmd(self.service, "restart")
+        self.wait_launch(2)
+        self.assertIn("https://10.1.2.3:48990/pin", self.run_cmd(self.service, "status"))
+        self.assertEqual(json.loads((self.root / "app-args").read_text()), [
+            "csrf_allowed_origins=https://proxy.local:444,https://bato-salon:48990,"
+            "https://10.1.2.3:48990,https://bato-salon.local:48990"])
+        self.assertEqual(config.read_bytes(), original)
+        (self.base / "lan-origins.off").touch()
+        self.run_cmd(self.service, "restart")
+        self.wait_launch(3)
+        self.assertNotIn("/pin", self.run_cmd(self.service, "status"))
+        self.assertEqual(json.loads((self.root / "app-args").read_text()), [])
+
+    def test_xorg_update_then_repair_legacy_tile(self):
+        self.xorg()
+        apps = self.home / ".config/sunshine/apps.json"
+        apps.parent.mkdir()
+        state = apps.with_name("sunshine_state.json")
+        state.write_bytes(b"fixture")
+        legacy = "xrandr --output HDMI-1 --mode 1920x1080"
+        pair = {"do": legacy, "undo": legacy}
+        icon = self.home / "pro/sunshine/extras/batocera.png"
+        other = {"name": "Autre", "prep-cmd": [pair]}
+        tile = {"name": "BATOCERA", "image-path": str(icon), "prep-cmd": [pair]}
+        data = {"env": {"TEST": "abc"}, "apps": [tile, other]}
+        original = json.dumps(data).replace("/", r"\/").encode()
+        apps.write_bytes(original)
+        apps.chmod(0o600)
+        manager = self.src / "manager.py"
+        latest = manager.read_text()
+        manager.write_text(re.sub(r'^VERSION = ".+"$', 'VERSION = "4.1.1"', latest, flags=re.M))
+        self.snapshot()
+        self.run_cmd(self.src / "install.sh")
+        self.wait_launch(1)
+        manager.write_text(latest)
+        self.snapshot()
+        self.run_cmd(self.service, "update")
+        self.assertEqual(apps.read_bytes(), original)
+        before = self.log.read_text().count("Launching Sunshine")
+        self.assertIn("réparée", self.run_cmd(self.service, "repair-batocera"))
+        self.wait_launch(before + 1)
+        data["apps"][0] = {"name": "BATOCERA"}
+        self.assertEqual(json.loads(apps.read_bytes()), data)
+        self.assertEqual(apps.stat().st_mode & 0o777, 0o600)
+        backups = self.base / "app-backups"
+        backup, = backups.iterdir()
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(state.read_bytes(), b"fixture")
+        self.assertIn("inchangée", self.run_cmd(self.service, "repair-batocera"))
+        self.assertEqual(list(backups.iterdir()), [backup])
+        self.assertIn("Capture x11", self.run_cmd(self.service, "status"))
+        self.assertNotIn("PID inactif", self.run_cmd(self.service, "status"))
+
+    def test_repair_preserves_custom_commands_and_icon(self):
+        self.xorg()
+        self.run_cmd(self.src / "install.sh")
+        self.wait_launch(1)
+        self.run_cmd(self.service, "stop")
+        apps = self.home / ".config/sunshine/apps.json"
+        apps.parent.mkdir()
+        icon = self.home / "pro/sunshine/extras/batocera.png"
+        icon.parent.mkdir(parents=True)
+        icon.touch()
+        legacy = "xrandr --output HDMI-1 --mode 1920x1080"
+        custom = {"do": legacy, "undo": "xrandr --output HDMI-1 --mode 3840x2160"}
+        tile = {"name": "BATOCERA", "image-path": str(icon), "prep-cmd": [custom]}
+        data = {"env": {}, "apps": [tile]}
+        apps.write_text(json.dumps(data))
+        self.assertIn("inchangée", self.run_cmd(self.service, "repair-batocera"))
+        tile["prep-cmd"].append({"do": legacy, "undo": legacy, "elevated": False})
+        apps.write_text(json.dumps(data))
+        self.run_cmd(self.service, "repair-batocera")
+        tile["prep-cmd"].pop()
+        self.assertEqual(json.loads(apps.read_bytes()), data)
+        self.assertIn("PID inactif", self.run_cmd(self.service, "status"))
+
+    def test_repair_refuses_ambiguous_profiles(self):
+        self.xorg()
+        self.run_cmd(self.src / "install.sh")
+        self.wait_launch(1)
+        apps = self.home / ".config/sunshine/apps.json"
+        apps.parent.mkdir()
+        for contents in ('{', '{"apps": []}', '{"env":{},"apps":[{}]}',
+                         '{"env":{},"apps":[{"name":"BATOCERA"},{"name":"BATOCERA"}]}'):
+            apps.write_text(contents)
+            self.run_cmd(self.service, "repair-batocera", fail=True)
+            self.assertEqual(apps.read_text(), contents)
+        (self.base / "sunshine-x11.conf").write_text("file_apps = custom.json\n")
+        self.assertIn("personnalisée", self.run_cmd(self.service, "repair-batocera", fail=True))
+        self.assertFalse((self.base / "app-backups").exists())
+        self.assertEqual(self.log.read_text().count("Launching Sunshine"), 1)
+
     def test_install_update_and_rollback(self):
         self.run_cmd(self.src / "install.sh")
         self.wait_launch(1)
         self.assertIn("enable SUNSHINE", (self.root / "services.log").read_text())
         self.assertIn("Auto on", self.run_cmd(self.service, "status"))
+        self.assertIn("https://bato-salon.local:47990/pin", self.run_cmd(self.service, "status"))
         self.assertEqual((self.base / "sunshine.conf").read_bytes(),
                          (ROOT / "sunshine.conf.example").read_bytes())
         first = self.current.resolve()

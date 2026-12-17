@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import assets
 
-VERSION = "4.1.1"
+VERSION = "4.1.2"
 FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh")
 HOME = Path("/userdata/system")
 BASE = HOME / "sunshine-test"
@@ -29,14 +30,119 @@ CONF = BASE / "sunshine.conf"
 X11_CONF = BASE / "sunshine-x11.conf"
 LOG = BASE / "sunshine-service.log"
 PID = Path("/run/batocera-sunshine.pid")
+WEB = Path("/run/batocera-sunshine.urls")
+LAN_OFF = BASE / "lan-origins.off"
 OFF, LAST = BASE / "auto.off", BASE / "last-check"
 APP = "sunshine.AppImage"
 VA_DIRS = ("/usr/lib64/dri", "/usr/lib/dri", "/usr/lib/va")
+LAN_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in
+                     ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
 def backend(folder):
     # v4.0 installations only supported labwc.
     return metadata(folder).get("backend", "wlr")
+
+
+def config_path(folder):
+    return X11_CONF if backend(folder) == "x11" else CONF
+
+
+def lan_addresses():
+    """Only assigned private IPv4 addresses of active Ethernet/Wi-Fi interfaces."""
+    try:
+        result = sp.run(["ip", "-4", "addr", "show"], capture_output=True, timeout=2,
+                        text=True, errors="replace", check=True)
+    except (OSError, sp.SubprocessError):
+        return []
+    addresses = []
+    active = False
+    for line in result.stdout.splitlines():
+        if line and not line[0].isspace():
+            active = False
+            header = re.match(r"^\d+:\s+([^:@\s]+)(?:@[^:]+)?:\s+<([^>]*)>", line)
+            if header:
+                interface, flags = header.groups()
+                active = ("UP" in flags.split(",") and "state DOWN" not in line
+                          and re.fullmatch(r"(?:eth|en|wl|usb|lan|bond|br\d)[\w.-]*", interface) is not None)
+            continue
+        ip = re.match(r"\s+inet\s+([0-9.]+)/", line)
+        if not active or not ip or "scope global" not in line:
+            continue
+        try:
+            addr = ipaddress.IPv4Address(ip[1])
+        except ValueError:
+            continue
+        if any(addr in subnet for subnet in LAN_NETWORKS):
+            addresses.append(str(addr))
+    return list(dict.fromkeys(addresses))
+
+
+def sunshine_settings(config):
+    values = {}
+    for line in config.read_text().splitlines():
+        key, sep, value = line.partition("#")[0].partition("=")
+        if sep and value.strip():
+            values.setdefault(key.strip(), value.strip())  # Sunshine uses the first occurrence
+    return values
+
+
+def web_origins(config, wait=False):
+    """Return local UI URLs and the merged, single AppImage option if needed."""
+    if LAN_OFF.exists():
+        return [], None
+    values = sunshine_settings(config)
+    port = values.get("port", "47989")
+    if (values.get("origin_web_ui_allowed", "lan") == "pc"
+            or not re.fullmatch(r"[0-9]{1,5}", port) or not 1029 <= int(port) <= 65514):
+        return [], None
+    manual = [s.strip() for s in values.get("csrf_allowed_origins", "").split(",") if s.strip()]
+    # AppRun forwards unquoted arguments. Leave unusual settings entirely to Sunshine.
+    if any(not re.fullmatch(r"https://(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?/?", s)
+           for s in manual):
+        print("Origines CSRF personnalisées non reconnues, configuration conservée.", file=sys.stderr)
+        return [], None
+    bind = values.get("bind_address", "0.0.0.0")
+    if bind in ("::1", "localhost") or bind.startswith("127."):
+        return [], None
+    addresses = lan_addresses()
+    # At boot DHCP can finish after ES. Keep offline startup bounded.
+    if wait and not addresses and shutil.which("ip"):
+        for _ in range(3):
+            time.sleep(1)
+            addresses = lan_addresses()
+            if addresses:
+                break
+    if bind not in ("0.0.0.0", "::"):
+        if bind not in addresses:
+            return [], None
+        addresses = [bind]
+    label = os.uname().nodename.lower().removesuffix(".").removesuffix(".local")
+    if (re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            and not re.fullmatch(r"localhost|[0-9]+|0x[0-9a-f]+", label)):
+        addresses.extend((label, label + ".local"))
+    local = [f"https://{host}:{int(port) + 1}" for host in addresses]
+    if all(origin in manual for origin in local):
+        return local, None
+    return local, "csrf_allowed_origins=" + ",".join(dict.fromkeys(manual + local))
+
+
+def serve():
+    """Resolve the current LAN only once the Xorg or Wayland screen is ready."""
+    config = config_path(SRC)
+    argv = [SRC / APP, config]
+    try:
+        urls, option = web_origins(config, wait=True)
+        if option:
+            argv.append(option)
+        if urls:
+            print("Interface locale :", " ".join(urls))
+            WEB.write_text("\n".join(urls) + "\n")
+    except (OSError, UnicodeError) as exc:
+        print(f"Adresses locales indisponibles ({exc}).")
+    display = f"Xorg, DISPLAY={os.environ['DISPLAY']}" if config == X11_CONF else "Wayland"
+    print(f"Launching Sunshine ({display})")
+    os.execv(SRC / APP, argv)
 
 
 def is_running(pattern):
@@ -313,9 +419,10 @@ def start():
     if running():
         print("Service déjà lancé.")
         return
-    config = X11_CONF if backend(CURRENT) == "x11" else CONF
+    config = config_path(CURRENT)
     if not config.is_file() or not (CURRENT / APP).is_file():
         raise RuntimeError("Installation incomplète. Relance install.sh.")
+    WEB.unlink(missing_ok=True)
     with LOG.open("ab") as log:
         proc = sp.Popen([sys.executable, "-IBu", CURRENT / "manager.py", "_boot"],
                         stdout=log, stderr=sp.STDOUT, stdin=sp.DEVNULL,
@@ -429,7 +536,7 @@ def activate(tmp, candidate, old, action, no_auto):
     if candidate:
         release = RELEASES / f"build-{time.time_ns()}"
         candidate.rename(release)
-    config = X11_CONF if backend(release) == "x11" else CONF
+    config = config_path(release)
     if not config.exists():
         if config == X11_CONF:
             # Leave encoder, output and server name to Sunshine on this host.
@@ -513,6 +620,62 @@ def rollback():
     print("Version précédente rétablie.")
 
 
+def repair_batocera():
+    """Opt-in repair of the old BATOCERA tile. Never run from an automatic update."""
+    path = HOME / ".config/sunshine/apps.json"
+    settings = sunshine_settings(config_path(CURRENT))
+    if settings.get("file_apps", str(path)) not in (str(path), "apps.json") or path.is_symlink():
+        raise RuntimeError("Liste d'applications personnalisée. Aucun changement.")
+    original = path.read_bytes()
+    data = json.loads(original)
+    if (not isinstance(data, dict) or "env" not in data or not isinstance(data.get("apps"), list)
+            or any(not isinstance(app, dict) or not isinstance(app.get("name"), str)
+                   for app in data["apps"])):
+        raise ValueError("Format apps.json inattendu. Aucun changement.")
+    tiles = [app for app in data["apps"] if app["name"] == "BATOCERA"]
+    if len(tiles) != 1:
+        raise RuntimeError("Impossible d'identifier une vignette BATOCERA unique. Aucun changement.")
+    app = tiles[0]
+    commands = app.get("prep-cmd", [])
+    if not isinstance(commands, list):
+        raise ValueError("Format prep-cmd inattendu. Aucun changement.")
+    legacy = "xrandr --output HDMI-1 --mode 1920x1080"
+    keep = [cmd for cmd in commands if not (
+        isinstance(cmd, dict) and cmd.get("do") == cmd.get("undo") == legacy
+        and cmd.keys() <= {"do", "undo", "elevated"})]
+    if len(keep) == len(commands):
+        print("Aucune commande HDMI-1 identique à retirer. Vignette inchangée.")
+        return
+    if keep:
+        app["prep-cmd"] = keep
+    else:
+        del app["prep-cmd"]
+    # Sunshine already uses its default icon when this old PNG is missing.
+    # Omitting it keeps the same generated app ID in Moonlight.
+    icon = HOME / "pro/sunshine/extras/batocera.png"
+    if app.get("image-path") == str(icon) and not icon.exists():
+        del app["image-path"]
+    backups = BASE / "app-backups"
+    backups.mkdir(mode=0o700, exist_ok=True)
+    backup = backups / f"apps-{time.time_ns()}.json"
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        candidate = Path(tmp) / "apps.json"
+        candidate.write_text(json.dumps(data, ensure_ascii=False, indent=4, allow_nan=False) + "\n")
+        shutil.copymode(path, candidate)
+        active = running()
+        if active:
+            stop()
+        try:
+            if path.read_bytes() != original:
+                raise RuntimeError("apps.json a changé entre-temps. Réessaie la réparation.")
+            shutil.copy2(path, backup)
+            os.replace(candidate, path)
+            print(f"Vignette BATOCERA réparée. Sauvegarde : {backup}")
+        finally:
+            if active:
+                start()
+
+
 def main():
     if os.geteuid() != 0:
         raise RuntimeError("Lancer en root sur Batocera.")
@@ -523,13 +686,15 @@ def main():
         parser.add_argument("appimage", nargs="?")
         opts = parser.parse_args(args)
         deploy(cmd, opts.appimage, opts.no_auto)
-        print(f"Interface après démarrage : https://<IP-BATOCERA>:47990\nÉtat : {SERVICE} status")
+        print(f"État et adresses après démarrage : {SERVICE} status")
     elif cmd in ("update", "check"):
         os.execlp("bash", "bash", SRC / "install.sh", "--" + cmd)
     elif cmd in ("_auto-update", "_update", "_check"):
         deploy(cmd)
     elif cmd == "_boot":
         boot()
+    elif cmd == "_serve":
+        serve()
     elif cmd == "_launch":
         ensure_devices()
         mode = backend(SRC)
@@ -550,9 +715,16 @@ def main():
             auto(args == ["on"])
     elif cmd == "status":
         info = metadata(CURRENT)
+        pid = running()
         print(f"Service {info['integration']} | Sunshine {info['tag']} | "
-              f"Auto {'off' if OFF.exists() else 'on'} | Capture {backend(CURRENT)} | PID {running() or 'inactif'}")
+              f"Auto {'off' if OFF.exists() else 'on'} | Capture {backend(CURRENT)} | PID {pid or 'inactif'}")
+        if pid and WEB.is_file():
+            for url in WEB.read_text().splitlines():
+                print(f"Appairage Moonlight : {url}/pin")
         print(f"Journal : {LOG}")
+    elif cmd == "repair-batocera":
+        with lock("update.lock"), lock("service.lock"):
+            repair_batocera()
     elif cmd == "rollback":
         with lock("update.lock"), lock("service.lock"):
             rollback()
@@ -563,7 +735,7 @@ def main():
             SERVICE.unlink(missing_ok=True)
             print("Service supprimé. Configuration, appairages et versions conservés.")
     else:
-        sys.exit(f"Usage : {SERVICE} start|stop|restart|status|check|update|auto on|auto off|rollback|uninstall")
+        sys.exit(f"Usage : {SERVICE} start|stop|restart|status|check|update|auto on|auto off|repair-batocera|rollback|uninstall")
 
 
 if __name__ == "__main__":

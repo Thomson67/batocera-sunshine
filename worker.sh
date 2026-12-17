@@ -1,8 +1,7 @@
 #!/bin/bash
 # The manager sets the environment and redirects this worker's log.
 set -eu
-APP="$(dirname "$0")/sunshine.AppImage"
-CONF=/userdata/system/sunshine-test/sunshine.conf
+MANAGER="$(dirname "$0")/manager.py"
 RC="$XDG_CONFIG_HOME/labwc/rc.xml"
 
 log() { printf '[%(%Y-%m-%dT%H:%M:%S%z)T] %s\n' -1 "$*"; }
@@ -10,13 +9,9 @@ fail() { log "$*" >&2; exit 1; }
 
 log "Starting worker HOME=$HOME XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
 if [[ ${1:-} == x11 ]]; then
-  CONF=/userdata/system/sunshine-test/sunshine-x11.conf
-  [[ -x $APP && -f $CONF ]] || fail "Missing executable $APP or configuration $CONF"
-  log "Launching Sunshine (Xorg, DISPLAY=$DISPLAY)"
-  exec "$APP" "$CONF"
+  exec python3 -IBu "$MANAGER" _serve
 fi
 
-[[ -x $APP && -f $CONF ]] || fail "Missing executable $APP or configuration $CONF"
 for ((i=0; i<90; i++)); do
   if [[ -S $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ]] && pgrep -x labwc >/dev/null &&
       wlr-randr >/dev/null 2>&1; then
@@ -132,5 +127,4 @@ sleep 5
 [[ $(output_state) == ready ]] || fail "SUNSHINE output lost during startup"
 log "Wayland output ready"
 wlr-randr
-log "Launching Sunshine"
-exec "$APP" "$CONF"
+exec python3 -IBu "$MANAGER" _serve
