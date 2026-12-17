@@ -21,13 +21,35 @@ Sur **Batocera x86_64 43/44**, attends que le menu d’EmulationStation soit cha
 f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Thomson67/batocera-sunshine/main/install.sh -o "$f" && bash "$f" && rm -f "$f"
 ```
 
-La même commande installe le service sur un deuxième PC ou migre la v3 sur le premier. Aucun clonage Git, transfert d’AppImage ou redémarrage du PC n’est nécessaire. Le service démarre en arrière-plan et se relancera avec Batocera.
+La même commande installe le service sur un deuxième PC ou migre la v3 sur le premier. L’installation standard se fait sans clonage Git, transfert d’AppImage ni redémarrage du PC. Le service démarre en arrière-plan et se relancera avec Batocera. Si tu utilises Xorg sans écran, consulte [le réglage à 60 images/s](#xorg-sans-écran-à-60-images-par-seconde).
 
 1. Consulte `/userdata/system/services/SUNSHINE status`. La mention `Capture x11` indique Xorg et `Capture wlr` indique Wayland. Le PID correspond au processus de démarrage, qui peut encore préparer le serveur web.
 2. Sur Windows, ouvre le lien d’appairage en `https://` affiché par `status`. Privilégie celui avec l’IP locale de Batocera. Si le service vient de démarrer, attends quelques secondes puis relance `status`. Sur une installation neuve, crée tes identifiants Sunshine.
 3. Dans [Moonlight](https://moonlight-stream.org/), sélectionne ce PC ou ajoute son IP. Saisis le PIN dans Sunshine, puis ouvre **Desktop** ou ta vignette **BATOCERA**. Utilise **Ctrl + Alt + Maj + X** pour basculer entre fenêtre et plein écran dans Moonlight sur PC.
 
 Sur un nouveau PC, crée un nouvel appairage. Sur le même PC, l’installateur conserve les réglages de chaque profil ainsi que les identifiants, certificats et appairages Moonlight. Il n’envoie aucun de ces fichiers à GitHub. Si tu passes de Xorg à Wayland ou inversement, relance la commande d’installation dans la nouvelle session.
+
+### Xorg sans écran à 60 images par seconde
+
+Quand toutes les sorties sont déconnectées, EmulationStation peut tomber à **1 image/s avec la synchronisation verticale** alors que Moonlight reçoit 60 images/s. Depuis la v4.1.4, tu peux demander à Xorg une cadence de secours de 60 images/s avec `-fakescreenfps 60`. Cette option complète le rétablissement du bureau en 1080p. Elle laisse les modes des écrans physiques et le réglage de synchronisation verticale d’ES inchangés.
+
+**Sur une installation v4 existante**, quitte le flux puis lance cette commande en SSH.
+
+```bash
+S=/userdata/system/services/SUNSHINE && "$S" update && "$S" xorg-60 on
+```
+
+**Pour une installation neuve sous Xorg**, ajoute `--xorg-60` dès l’installation.
+
+```bash
+f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Thomson67/batocera-sunshine/main/install.sh -o "$f" && bash "$f" --xorg-60 && rm -f "$f"
+```
+
+**Redémarre Batocera** après activation. Xorg se lance avant le service Sunshine. Vérifie ensuite le résultat avec `/userdata/system/services/SUNSHINE status`. La ligne `Xorg -fakescreenfps 60 | Configuré oui | Actif oui` confirme que le serveur a reçu l’option. Pour mesurer son effet, réactive la synchronisation verticale dans ES et observe son compteur d’images pendant le défilement, avec le HDMI déconnecté.
+
+Cette option est volontaire. Une mise à jour seule conserve ton choix. Elle nécessite le lancement standard par `startx` et un serveur X qui accepte `-fakescreenfps`. L’installateur sauvegarde le script `/boot/postshare.sh` s’il existe, puis y insère un bloc délimité. Si la partition était en lecture seule, il la remet en lecture seule après écriture. Au démarrage, ce bloc prépare `/etc/X11/xinit/xserverrc` dans le système temporaire de Batocera avant le lancement de Xorg. Il laisse les lanceurs personnalisés en place. Aucun enregistrement de l’overlay n’est nécessaire.
+
+**Pour annuler**, lance `/userdata/system/services/SUNSHINE xorg-60 off`, puis redémarre Batocera. La désinstallation du service et le retour à une version antérieure à la v4.1.4 retirent aussi le bloc. Si tu l’as modifié à la main, l’outil refuse de l’écraser.
 
 ### Appairage et protection CSRF
 
@@ -46,6 +68,8 @@ Réserve cette fonction à un réseau local de confiance. La protection CSRF res
 | Afficher les versions, le PID, le réglage automatique et les liens d’appairage | `/userdata/system/services/SUNSHINE status` |
 | Chercher les mises à jour sans les installer | `/userdata/system/services/SUNSHINE check` |
 | Mettre à jour maintenant | `/userdata/system/services/SUNSHINE update` |
+| Activer la cadence de secours de Xorg au prochain démarrage | `/userdata/system/services/SUNSHINE xorg-60 on` |
+| Rétablir le comportement d’origine au prochain démarrage | `/userdata/system/services/SUNSHINE xorg-60 off` |
 | Réparer l’ancienne vignette BATOCERA qui force HDMI-1 en 1080p | `/userdata/system/services/SUNSHINE repair-batocera` |
 | Désactiver les vérifications automatiques | `/userdata/system/services/SUNSHINE auto off` |
 | Les réactiver | `/userdata/system/services/SUNSHINE auto on` |
@@ -121,6 +145,7 @@ PATH="$PATH:/userdata/system/sunshine-test/current/bin" XDG_RUNTIME_DIR=/run WAY
 | `/userdata/system/sunshine-test/previous/` | Version précédente après mise à jour |
 | `/userdata/system/sunshine-test/service-backups/` | Sauvegarde de l’ancien lanceur, hors du dossier des services |
 | `/userdata/system/sunshine-test/app-backups/` | Copie de `apps.json` avant réparation de la vignette BATOCERA |
+| `/userdata/system/sunshine-test/boot-backups/` | Copies du script `postshare.sh` préexistant avant modification |
 | `/userdata/system/.config/labwc/rc.xml.bak-sunshine-service` | Copie de la configuration labwc avant insertion des raccourcis |
 
 Sous Wayland, Batocera peut régénérer `rc.xml` au démarrage. Le service attend labwc et EmulationStation, restaure les raccourcis **Ctrl + Alt + F11** (créer) et **Ctrl + Alt + F12** (supprimer), puis vérifie la stabilité de l’écran virtuel `SUNSHINE`. Un raccourci en conflit bloque l’ajout. Consulte le journal en cas d’échec. La désinstallation laisse l’écran virtuel actif jusqu’à sa suppression manuelle ou au redémarrage du compositeur.
@@ -136,6 +161,8 @@ The installer fetches the latest stable Sunshine AppImage, checks its SHA-256, e
 The AppImage may require `libwayland-client.so.0` even on Xorg. Starting with v4.1.1, the installer handles known missing libraries using SHA-256-verified Debian packages. Private copies stay inside each release. System libraries remain untouched.
 
 Starting with v4.1.3, the Xorg service checks twice for a 320×200 minimum desktop with all outputs disconnected. If supported, it requests a 1920×1080 desktop at startup using `xrandr --fb`. This does not enable a physical output or set a refresh rate. Connected screens and other desktop sizes are left alone. To opt out, create `/userdata/system/sunshine-test/x11-headless.off`.
+
+If EmulationStation drops to 1 FPS with VSync and no monitor, v4.1.4 adds an optional `--xorg-60` installer flag. On an existing Xorg installation, run `/userdata/system/services/SUNSHINE update` followed by `/userdata/system/services/SUNSHINE xorg-60 on`. This backs up any existing `/boot/postshare.sh` and adds a block to pass `-fakescreenfps 60` to Xorg through a temporary `xserverrc`. Reboot Batocera, then check `status` for `Configuré oui | Actif oui`. To undo, run `/userdata/system/services/SUNSHINE xorg-60 off` and reboot. Updates never opt you in.
 
 Starting with v4.1.2, `/userdata/system/services/SUNSHINE status` shows local HTTPS pairing links. The service combines the host’s private LAN addresses and local names with configured CSRF origins at startup. Restart the service after an address change. On an untrusted network, create `/userdata/system/sunshine-test/lan-origins.off` and restart the service to opt out.
 

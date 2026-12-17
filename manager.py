@@ -19,7 +19,7 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import assets
 
-VERSION = "4.1.3"
+VERSION = "4.1.4"
 FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh")
 HOME = Path("/userdata/system")
 BASE = HOME / "sunshine-test"
@@ -270,6 +270,160 @@ def x11_headless(env, report):
             print("Bureau Xorg vérifié en 1920x1080.")
     except (OSError, sp.SubprocessError) as exc:
         print(f"Redimensionnement Xorg indisponible ({exc}). Poursuite du démarrage.")
+
+
+# S12populateshare runs before S31emulationstation starts Xorg. The regular
+# SUNSHINE service runs too late to change the server's command line.
+BOOT = Path("/boot")
+SERVER_RC = Path("/etc/X11/xinit/xserverrc")
+XORG_RC = b'''#!/bin/sh
+# batocera-sunshine xorg-60
+for arg in "$@"; do
+    if [ "$arg" = -fakescreenfps ]; then exec /usr/bin/X "$@"; fi
+done
+exec /usr/bin/X "$@" -fakescreenfps 60
+'''
+HOOK_START = b"# BEGIN batocera-sunshine xorg-60\n"
+HOOK_END = b"# END batocera-sunshine xorg-60\n"
+# Keep the hook self-contained. No user-provided scripts or AppImage are
+# executed here. A hard link publishes the complete file without clobbering.
+XORG_HOOK = HOOK_START + br'''if [ "${1:-}" = start ]; then
+    (
+        rc=/etc/X11/xinit/xserverrc
+        [ ! -e "$rc" ] && [ ! -L "$rc" ] || exit 0
+        [ -f /userdata/system/services/SUNSHINE ] || exit 0
+        grep -Eq '"backend"[[:space:]]*:[[:space:]]*"x11"' /userdata/system/sunshine-test/current/version.json || exit 0
+        grep -Eq '^[[:space:]]*(/usr/bin/)?startx[[:space:]]*&?[[:space:]]*$' /etc/init.d/S31emulationstation || exit 0
+        /usr/bin/X -help 2>&1 | grep -Eq '^[[:space:]]*-fakescreenfps[[:space:]]' || exit 0
+        tmp=$(mktemp "$rc.XXXXXX") || exit 0
+        trap 'rm -f "$tmp"' EXIT
+        cat > "$tmp" <<'SUNSHINE_XSERVER' || exit 0
+''' + XORG_RC + br'''SUNSHINE_XSERVER
+        chmod 755 "$tmp" && ln "$tmp" "$rc"
+    ) || echo "Sunshine: standard Xorg startup." >&2
+fi
+''' + HOOK_END
+NEW_POSTSHARE = b"#!/bin/bash\n# Created by batocera-sunshine\n" + XORG_HOOK
+
+
+def check_xorg_60():
+    if detect_backend() != "x11":
+        raise RuntimeError("L'option --xorg-60 nécessite une session Xorg native.")
+    if not (b"/boot/postshare.sh start" in Path("/etc/init.d/S12populateshare").read_bytes()
+            and re.search(rb"^[ \t]*(/usr/bin/)?startx[ \t]*&?[ \t]*$",
+                          Path("/etc/init.d/S31emulationstation").read_bytes(), re.M)):
+        raise RuntimeError("Démarrage postshare/startx non reconnu.")
+    startx = Path("/usr/bin/startx").read_bytes()
+    if (b"sysserverrc=/etc/X11/xinit/xserverrc" not in startx.splitlines()
+            or b"defaultserver=/usr/bin/X" not in startx.splitlines()
+            or b"-fakescreenfps" in startx):
+        raise RuntimeError("Configuration startx personnalisée. Aucun changement.")
+    for path in (Path("/.xserverrc"), HOME / ".xserverrc", SERVER_RC):
+        if path.is_symlink() or (path.exists() and not (
+                path == SERVER_RC and path.is_file() and path.read_bytes() == XORG_RC)):
+            raise RuntimeError(f"Configuration Xorg existante préservée : {path}")
+    help_text = sp.run(["/usr/bin/X", "-help"], stdout=sp.PIPE, stderr=sp.STDOUT, timeout=5).stdout
+    if not re.search(rb"^\s*-fakescreenfps\s", help_text, re.M):
+        raise RuntimeError("Le serveur X ne propose pas -fakescreenfps.")
+
+
+def edit_postshare(original, enable):
+    """Return updated bytes, or None for a file created solely by this tool."""
+    data = original or b""
+    if HOOK_START.strip() in data or HOOK_END.strip() in data:
+        if data.count(HOOK_START.strip()) != 1 or data.count(HOOK_END.strip()) != 1 or XORG_HOOK not in data:
+            raise RuntimeError("Bloc xorg-60 modifié ou en double dans postshare.sh. Fichier préservé.")
+        if enable:
+            return data
+        return None if data == NEW_POSTSHARE else data.replace(XORG_HOOK, b"", 1)
+    if not enable:
+        return original
+    if original is None:
+        return NEW_POSTSHARE
+    # Insert before any early exit, retaining the original shebang and bytes.
+    if b"\x00" in data or b"\r" in data or b"-fakescreenfps" in data or b"xserverrc" in data:
+        raise RuntimeError("Format ou réglage Xorg personnalisé dans postshare.sh. Fichier préservé.")
+    offset = data.find(b"\n") + 1 if data.startswith(b"#!") else 0
+    return data[:offset] + XORG_HOOK + data[offset:]
+
+
+@contextlib.contextmanager
+def writable_boot():
+    if not os.path.ismount(BOOT):
+        raise RuntimeError("Partition /boot non montée.")
+    readonly = os.statvfs(BOOT).f_flag & os.ST_RDONLY
+    if readonly:
+        sp.run(["mount", "-o", "remount,rw", BOOT], check=True)
+    try:
+        yield
+    finally:
+        if readonly:
+            try:
+                sp.run(["mount", "-o", "remount,ro", BOOT], check=True)
+            except (OSError, sp.SubprocessError) as exc:
+                raise RuntimeError("Impossible de remettre /boot en lecture seule. "
+                                   "Vérifie avec mount puis lance mount -o remount,ro /boot.") from exc
+
+
+def postshare_change(enable):
+    path = BOOT / "postshare.sh"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise RuntimeError("Type de fichier postshare.sh non pris en charge. Aucun changement.")
+    original = path.read_bytes() if path.exists() else None
+    updated = edit_postshare(original, enable)
+    if updated is not None and updated != original:
+        sp.run(["bash", "-n"], input=updated, check=True)
+    return path, original, updated
+
+
+def configure_xorg_60(enable):
+    path, original, updated = postshare_change(enable)
+    if updated != original:
+        if original is not None and original != NEW_POSTSHARE:
+            backups = BASE / "boot-backups"
+            backups.mkdir(mode=0o700, exist_ok=True)
+            backup = backups / f"postshare-{time.time_ns()}.sh"
+            with backup.open("xb") as saved:
+                saved.write(original)
+            print(f"Sauvegarde : {backup}")
+        with writable_boot(), tempfile.TemporaryDirectory(dir=BOOT, prefix=".sunshine-") as work:
+            stage = Path(work) / path.name
+            if updated is not None:
+                with stage.open("xb") as output:
+                    output.write(updated)
+                    output.flush()
+                    os.fsync(output.fileno())
+                if original is not None and stage.stat().st_mode != path.stat().st_mode:
+                    shutil.copymode(path, stage)
+            if path.is_symlink() or (path.read_bytes() if path.exists() else None) != original:
+                raise RuntimeError("postshare.sh a changé pendant l'opération. Réessaie.")
+            if updated is None:
+                path.unlink()
+            else:
+                os.replace(stage, path)
+    if (not enable and not SERVER_RC.is_symlink() and SERVER_RC.is_file()
+            and SERVER_RC.read_bytes() == XORG_RC):
+        SERVER_RC.unlink()
+    print("Xorg sans écran : " + ("-fakescreenfps 60 configuré." if enable else "option désactivée.")
+          + " Redémarre Batocera pour appliquer le changement.")
+
+
+def xorg_60_installed():
+    path = BOOT / "postshare.sh"
+    return path.is_file() and not path.is_symlink() and HOOK_START.strip() in path.read_bytes()
+
+
+def xorg_60_status():
+    path = BOOT / "postshare.sh"
+    configured = path.is_file() and not path.is_symlink() and XORG_HOOK in path.read_bytes()
+    pid = sp.run(["pgrep", "-o", "-x", "Xorg|X"], capture_output=True, text=True).stdout.strip()
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if pid.isdecimal() else []
+    except OSError:
+        argv = []
+    active = any(a == b"-fakescreenfps" and b == b"60" for a, b in zip(argv, argv[1:]))
+    print(f"Xorg -fakescreenfps 60 | Configuré {'oui' if configured else 'non'} | "
+          f"Actif {'oui' if active else 'non'}")
 
 
 def ensure_devices():
@@ -623,11 +777,14 @@ def activate(tmp, candidate, old, action, no_auto):
             shutil.rmtree(prior, ignore_errors=True)
 
 
-def deploy(action, local=None, no_auto=False):
+def deploy(action, local=None, no_auto=False, xorg_60=False):
     background = action == "_auto-update"
     if background and OFF.exists():
         return
     mode, env = preflight(background)
+    if xorg_60:
+        check_xorg_60()
+        postshare_change(True)  # reject incompatible boot scripts before replacing a working service
     BASE.mkdir(exist_ok=True)
     RELEASES.mkdir(exist_ok=True)
     with lock("update.lock"), tempfile.TemporaryDirectory(dir=BASE, prefix=".stage-") as work:
@@ -644,12 +801,16 @@ def deploy(action, local=None, no_auto=False):
         with lock("service.lock"):
             if not background or not OFF.exists():
                 activate(Path(work), candidate, old, action, no_auto)
+                if xorg_60:
+                    configure_xorg_60(True)
 
 
 def rollback():
     if not PREVIOUS.is_dir():
         raise RuntimeError("Aucune version précédente gérée.")
     old, target = CURRENT.resolve(), PREVIOUS.resolve()
+    if version(metadata(target)["integration"]) < (4, 1, 4) and xorg_60_installed():
+        configure_xorg_60(False)
     active = running()
     if active:
         stop()
@@ -724,9 +885,10 @@ def main():
     if cmd == "install":
         parser = argparse.ArgumentParser()
         parser.add_argument("--no-auto", action="store_true")
+        parser.add_argument("--xorg-60", action="store_true")
         parser.add_argument("appimage", nargs="?")
         opts = parser.parse_args(args)
-        deploy(cmd, opts.appimage, opts.no_auto)
+        deploy(cmd, opts.appimage, opts.no_auto, opts.xorg_60)
         print(f"État et adresses après démarrage : {SERVICE} status")
     elif cmd in ("update", "check"):
         os.execlp("bash", "bash", SRC / "install.sh", "--" + cmd)
@@ -755,11 +917,20 @@ def main():
     elif cmd == "auto" and args in (["on"], ["off"]):
         with lock("service.lock"):
             auto(args == ["on"])
+    elif cmd == "xorg-60" and args in (["on"], ["off"]):
+        with lock("update.lock"), lock("service.lock"):
+            if args == ["on"]:
+                if backend(CURRENT) != "x11":
+                    raise RuntimeError("Profil Xorg requis. Relance install.sh dans la session Xorg.")
+                check_xorg_60()
+            configure_xorg_60(args == ["on"])
     elif cmd == "status":
         info = metadata(CURRENT)
         pid = running()
         print(f"Service {info['integration']} | Sunshine {info['tag']} | "
               f"Auto {'off' if OFF.exists() else 'on'} | Capture {backend(CURRENT)} | PID {pid or 'inactif'}")
+        if backend(CURRENT) == "x11":
+            xorg_60_status()
         if pid and WEB.is_file():
             for url in WEB.read_text().splitlines():
                 print(f"Appairage Moonlight : {url}/pin")
@@ -772,12 +943,15 @@ def main():
             rollback()
     elif cmd == "uninstall":
         with lock("update.lock"), lock("service.lock"):
+            if xorg_60_installed():
+                configure_xorg_60(False)
             stop()
             sp.run(["batocera-services", "disable", "SUNSHINE"], check=True)
             SERVICE.unlink(missing_ok=True)
             print("Service supprimé. Configuration, appairages et versions conservés.")
     else:
-        sys.exit(f"Usage : {SERVICE} start|stop|restart|status|check|update|auto on|auto off|repair-batocera|rollback|uninstall")
+        sys.exit(f"Usage : {SERVICE} start|stop|restart|status|check|update|auto on|auto off|"
+                 "xorg-60 on|xorg-60 off|repair-batocera|rollback|uninstall")
 
 
 if __name__ == "__main__":

@@ -4,8 +4,10 @@ set -euo pipefail
 
 case ${1:-} in
   -h|--help)
-    echo "Usage: bash install.sh [--local] [--no-auto] [/chemin/vers/Sunshine.AppImage]"
+    echo "Usage: bash install.sh [--local] [--no-auto] [--xorg-60] [/chemin/vers/Sunshine.AppImage]"
     echo "--local en premier pour installer les scripts depuis une copie du dépôt."
+    echo "--xorg-60 ajoute -fakescreenfps 60 au démarrage de Xorg via /boot/postshare.sh."
+    echo "Redémarrage de Batocera nécessaire pour appliquer cette option."
     exit 0 ;;
 esac
 (( EUID == 0 )) || { echo "Lancer en root sur Batocera." >&2; exit 1; }
