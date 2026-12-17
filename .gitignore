@@ -1,0 +1,7 @@
+sunshine_state.json
+sunshine.conf
+*.log
+*.pid
+*.AppImage
+*.bak*
+service-backups/
