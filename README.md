@@ -2,6 +2,22 @@
 
 [English quick start](#english-quick-start)
 
+### Essai temporaire pour les lancements de jeux sous Xorg sans écran
+
+Sur cette branche de test, `tools/xorg_games.py` s’utilise indépendamment de l’installateur. Il cible Batocera 43 Xorg sur `:0` quand toutes les sorties sont déconnectées et que `batocera-resolution currentResolution` renvoie une ligne vide. Dans cette situation, `configgen` peut s’arrêter avant le démarrage du jeu avec `ValueError: invalid literal for int() with base 10: ''`.
+
+Depuis le menu ES, sans jeu en cours, exécute en SSH sur Batocera la commande suivante si tu fais confiance à cette branche.
+
+```bash
+f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Thomson67/batocera-sunshine/test/xorg-games/tools/xorg_games.py -o "$f" && python3 -I "$f" test && rm -f "$f"
+```
+
+Le test vérifie l’empreinte du script de Batocera 43 et la géométrie du bureau. Il rétablit le bureau en 1080p si nécessaire puis monte une copie temporaire de `/run` sur `/usr/bin/batocera-resolution`. Tous les appels au programme passent par cette copie jusqu’à l’annulation ou au redémarrage. Le script d’origine reste intact. Sur le bureau 1080p sans écran, la copie conserve la taille au lancement et déclare un mode logique 1920 × 1080 à 60 Hz. Elle laisse les appels ciblant un connecteur et la gestion d’un écran reconnecté au code Batocera. Elle ne crée aucun connecteur physique et ne règle pas la cadence réelle de Xorg.
+
+Vérifie `currentResolution = 1920x1080`, lance un jeu puis contrôle le retour dans ES. Pour annuler depuis le menu, lance `python3 -I /run/sunshine-xorg-games/xorg_games.py off`. La désactivation conserve la taille actuelle du bureau. Redémarrer Batocera supprime également le montage. Aucun changement de `/boot` ou d’overlay n’est nécessaire pour ce test.
+
+## Présentation
+
 Diffuse EmulationStation et tes jeux vers Moonlight sur un autre PC. Depuis la v4.1, une seule commande installe le profil correspondant à la session graphique de Batocera.
 
 | Session | Écran diffusé | Encodage |
