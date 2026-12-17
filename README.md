@@ -51,6 +51,7 @@ Une mise à jour manuelle redémarre le service actif uniquement si elle install
 - Le programme d’installation et les contrôles de mise à jour téléchargent par HTTPS les scripts de la branche `main` de ce dépôt et les exécutent en root. Active l’automatisation uniquement si tu fais confiance à cette branche. Pour démarrer sans automatisation, remplace `bash "$f"` par `bash "$f" --no-auto` dans la commande initiale.
 - L’installateur sélectionne l’AppImage x86_64 de la [dernière version stable de Sunshine](https://github.com/SunshineStream/Sunshine/releases/latest) via l’API GitHub. Il vérifie la taille et l’empreinte SHA-256 publiées, contrôle l’architecture et lance `--version` dans un répertoire temporaire. Une AppImage existante dont l’empreinte correspond est réutilisée.
 - **Xorg** utilise `xrandr --query` pour vérifier l’accès à l’écran local d’EmulationStation. Le service récupère `DISPLAY` et, si nécessaire, `XAUTHORITY` à chaque lancement. Il n’installe aucun outil Wayland et ne force aucun pilote AMD.
+- **Bibliothèques de l’AppImage**. Même sous Xorg, le binaire peut demander `libwayland-client.so.0` avant d’ouvrir sa configuration. Depuis la v4.1.1, si `--version` signale une bibliothèque absente, l’installateur vérifie si elle figure dans la liste de `assets.py`. Il télécharge alors le paquet Debian 13 amd64 correspondant, contrôle son SHA-256 et extrait uniquement la bibliothèque dans `current/lib/`. Il relance le test pour détecter les dépendances suivantes. Le service utilise ces fichiers localement, sans modifier `/usr` ni démarrer de compositeur Wayland. Une dépendance inconnue arrête l’installation avant le remplacement du service.
 - **Wayland** requiert labwc et le pilote AMD `radeonsi` avec encodage H.264. L’installateur teste VA-API avec `vainfo` quand disponible. Si `wtype` ou `wlr-randr` manque, il vérifie le SHA-256 du paquet Debian amd64 correspondant, puis extrait uniquement son exécutable dans le dossier privé de la version. Voir [wtype](https://packages.debian.org/trixie/amd64/wtype/download) et [wlr-randr](https://packages.debian.org/trixie/amd64/wlr-randr/download).
 - Batocera fournit Bash, Python 3, curl, les certificats HTTPS, les utilitaires système, FUSE et les pilotes graphiques. L’installateur tente de charger les modules fournis par le noyau pour `uinput`, `uhid` et `fuse` si les périphériques manquent.
 - `/userdata` doit accepter les liens symboliques et les exécutables, par exemple sur ext4. Prévois de la place pour deux versions installées, la version en préparation et une éventuelle ancienne AppImage v3.
@@ -61,7 +62,7 @@ Pour utiliser des sources déjà copiées sur Batocera et une AppImage locale de
 bash install.sh --local --no-auto /userdata/system/sunshine-test/sunshine.AppImage
 ```
 
-Cette variante fonctionne hors ligne lorsque les outils du profil sont déjà disponibles. L’AppImage locale est choisie par l’utilisateur, sans vérification de provenance via GitHub. Une mise à jour manuelle ou la réactivation du mode automatique fera à nouveau suivre les versions stables officielles.
+Cette variante fonctionne hors ligne lorsque les outils et bibliothèques nécessaires sont déjà disponibles sur le système ou dans le cache de la version installée. L’AppImage locale est choisie par l’utilisateur, sans vérification de provenance via GitHub. Une mise à jour manuelle ou la réactivation du mode automatique fera à nouveau suivre les versions stables officielles.
 
 ## Diagnostic et sauvegardes
 
@@ -84,6 +85,8 @@ PATH="$PATH:/userdata/system/sunshine-test/current/bin" XDG_RUNTIME_DIR=/run WAY
 | `/userdata/system/sunshine-test/sunshine.conf` | Réglages Wayland |
 | `/userdata/system/.config/sunshine/` | Identifiants, certificats et appairages privés |
 | `/userdata/system/sunshine-test/current/` | Scripts et AppImage actifs |
+| `/userdata/system/sunshine-test/current/lib/` | Bibliothèques privées, uniquement si nécessaires |
+| `/userdata/system/sunshine-test/current/packages/` | Paquets des bibliothèques, vérifiés à chaque réutilisation |
 | `/userdata/system/sunshine-test/previous/` | Version précédente après mise à jour |
 | `/userdata/system/sunshine-test/service-backups/` | Sauvegarde de l’ancien lanceur, hors du dossier des services |
 | `/userdata/system/.config/labwc/rc.xml.bak-sunshine-service` | Copie de la configuration labwc avant insertion des raccourcis |
@@ -97,6 +100,8 @@ Le mode virtuel ne maintient pas la connexion HDMI physique du projecteur. La fl
 For **Batocera 43/44 x86_64**, wait for EmulationStation, then run the [one-line installer](#installation-en-une-commande) as root over SSH. The original AMD setup worked on a Radeon RX 9070 XT. The new installer has been tested with simulated devices and downloads.
 
 The installer fetches the latest stable Sunshine AppImage, checks its SHA-256, enables the service and starts it in the background. Xorg uses `xrandr` and captures the existing desktop, so HDMI disconnection can affect streaming. Wayland uses labwc and AMD VA-API with a virtual 1080p60 display. Missing `wtype` and `wlr-randr` tools are installed locally only for Wayland. Both profiles need FUSE and a filesystem supporting symlinks. Existing settings and pairings are preserved. Open `https://YOUR-BATOCERA-IP:47990` to create credentials and pair Moonlight.
+
+The AppImage may require `libwayland-client.so.0` even on Xorg. Starting with v4.1.1, the installer handles known missing libraries using SHA-256-verified Debian packages. Private copies stay inside each release. System libraries remain untouched.
 
 Automatic updates run at service start at most once every 24 hours. Updates trust and execute this repository’s `main` branch as root. To opt out during installation use `bash "$f" --no-auto` instead of `bash "$f"`. Run `/userdata/system/services/SUNSHINE` with `status`, `check`, `update`, `auto off`, `auto on`, `rollback` or `uninstall`. Manual updates restart a running service if something changed. Rollback pauses automatic updates. Configuration and pairing data stay in place.
 

@@ -1,4 +1,4 @@
-"""Téléchargements et outils Wayland privés pour Batocera x86_64."""
+"""Téléchargements, utilitaires et bibliothèques privés pour Batocera x86_64."""
 
 import hashlib
 import io
@@ -13,10 +13,31 @@ from pathlib import Path
 
 # GitHub repository ID of SunshineStream/Sunshine (formerly LizardByte/Sunshine).
 _RELEASE = "https://api.github.com/repositories/438803890/releases/latest"
-_DEBIAN = "https://deb.debian.org/debian/pool/main/w"
+_DEBIAN = "https://deb.debian.org/debian/pool/main"
 _PACKAGES = {
     "wtype": ("0.4-3", "242f187a2da3a910fcbf28d4f13d4f6905b1eb2c3c666597dd1e45c4d3258c32"),
     "wlr-randr": ("0.4.1-1", "fd6a462fca32c9555f11b40eaeba61c7c31ed7b56d0cbd5bb3db06f92d0ec4fb"),
+}
+# Debian 13 amd64, verified against packages.debian.org/trixie/amd64/<package>/download.
+# Only a missing SONAME from this table can trigger a download. Never install a
+# compositor, execute package scripts, replace system libraries or fetch arbitrary names.
+_LIBRARIES = {
+    "libwayland-client.so.0": ("w/wayland/libwayland-client0_1.23.1-3_amd64.deb",
+                               "d1607e1db1a7c5378a2e5c6ae7b20f64dc6acf134f953d84a7f5204b74339f33"),
+    "libwayland-server.so.0": ("w/wayland/libwayland-server0_1.23.1-3_amd64.deb",
+                               "2967212bd582e0dffca443fdc44f4c660e7368d41f7ee3a7f6314e0c3abfe9ea"),
+    "libwayland-cursor.so.0": ("w/wayland/libwayland-cursor0_1.23.1-3_amd64.deb",
+                               "26fccae2b1228744de0cad6c688550b8d13cd4e8d4ccf0cfdae015634ece673f"),
+    "libwayland-egl.so.1": ("w/wayland/libwayland-egl1_1.23.1-3_amd64.deb",
+                            "7c5c3429028b39b9432792db08cb218c43891df439ebc648b83ebee676a80ec5"),
+    "libffi.so.8": ("libf/libffi/libffi8_3.4.8-2_amd64.deb",
+                    "0ebdc340de33333639c3c63874cd4b15ac2e83dfa1ef3053b7eefaf4919f4f68"),
+    "libva-wayland.so.2": ("libv/libva/libva-wayland2_2.22.0-3_amd64.deb",
+                           "0ed2b236615b7dabee911e66152b3fb61572e6305811a9646cb4ef9828e3b78e"),
+    "libxkbcommon.so.0": ("libx/libxkbcommon/libxkbcommon0_1.7.0-2_amd64.deb",
+                          "f75ee544f55acc6a271debfab3ea4ae0458afc89d81cfe1a71137e07d4895b86"),
+    "libnuma.so.1": ("n/numactl/libnuma1_2.0.19-1_amd64.deb",
+                     "e578583f73f8208564e5035b18aa729c441fc7ecb389c666923552e123f4d655"),
 }
 
 
@@ -84,8 +105,13 @@ def latest(tmp):
     return {"tag": tag, "sha256": digest[1], "size": size, "url": url}
 
 
-def _extract(package, name):
-    """Lire seulement usr/bin/<nom> dans le membre data.tar du paquet ar vérifié."""
+def _extract(package, name, *, library=False):
+    """Lire uniquement le fichier ordinaire attendu dans le paquet ar vérifié."""
+    if library:
+        # Skip the SONAME symlink and read its versioned file, e.g. .so.0.23.1.
+        match = re.compile(r"usr/lib/x86_64-linux-gnu/" + re.escape(name) + r"(?:\.[0-9]+)*")
+    else:
+        match = re.compile(r"usr/bin/" + re.escape(name))
     with package.open("rb") as deb:
         if deb.read(8) != b"!<arch>\n":
             raise ValueError(f"Paquet Debian invalide pour {name}")
@@ -104,15 +130,54 @@ def _extract(package, name):
         try:
             import lzma
         except ImportError:
-            data = subprocess.run(["xz", "-dc"], input=data, stdout=subprocess.PIPE,
-                                  check=True, timeout=15).stdout
+            # Some Buildroot images ship BusyBox's xzcat without Python's lzma.
+            for command in (["xz", "-dc"], ["xzcat"], ["unxz", "-c"], ["busybox", "xzcat"]):
+                try:
+                    data = subprocess.run(command, input=data, stdout=subprocess.PIPE,
+                                          check=True, timeout=15).stdout
+                    break
+                except FileNotFoundError:
+                    continue
+            else:
+                raise RuntimeError("Décompression XZ indisponible sur cette image Batocera.")
         else:
-            data = lzma.decompress(data)
+            try:
+                data = lzma.decompress(data)
+            except lzma.LZMAError as exc:
+                raise ValueError(f"Décompression XZ impossible pour {name}") from exc
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
         for entry in archive:
-            if entry.name.removeprefix("./") == f"usr/bin/{name}" and entry.isfile():
+            if entry.isfile() and match.fullmatch(entry.name.removeprefix("./")):
                 return archive.extractfile(entry).read()
     raise ValueError(f"Binaire {name} absent du paquet Debian")
+
+
+def _package(directory, old, relative, url_path, digest):
+    package = directory / relative
+    package.parent.mkdir(exist_ok=True)
+    if old and (old / relative).is_file():
+        shutil.copyfile(old / relative, package)
+    if package.exists() and sha(package) != digest:
+        package.unlink()
+    if not package.exists():
+        fetch(f"{_DEBIAN}/{url_path}", package, sha256=digest)
+    return package
+
+
+def install_library(directory, old, name):
+    """Copy one verified shared object into the candidate release only."""
+    url_path, digest = _LIBRARIES[name]
+    package = _package(directory, old, f"packages/{name}.deb", url_path, digest)
+    try:
+        data = _extract(package, name, library=True)
+    except (OSError, EOFError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        raise RuntimeError(f"Extraction impossible de {name} ({exc})") from exc
+    if data[:6] != b"\x7fELF\x02\x01" or data[16:20] != b"\x03\x00\x3e\x00":
+        raise ValueError(f"Bibliothèque ELF x86_64 invalide : {name}")
+    target = directory / "lib" / name
+    target.parent.mkdir(exist_ok=True)
+    target.write_bytes(data)
+    return sha(target)
 
 
 def tools(directory, old):
@@ -122,15 +187,8 @@ def tools(directory, old):
         found = shutil.which(name)
         if found and (not old or Path(found).resolve() != (old / "bin" / name).resolve()):
             continue
-        target.mkdir(exist_ok=True)
-        package = target / f".{name}.deb"
-        cached = old / "bin" / package.name if old else None
-        if not package.exists() and cached and cached.is_file():
-            shutil.copyfile(cached, package)
-        if package.exists() and sha(package) != digest:
-            package.unlink()
-        if not package.exists():
-            fetch(f"{_DEBIAN}/{name}/{name}_{version}_amd64.deb", package, sha256=digest)
+        package = _package(directory, old, f"bin/.{name}.deb",
+                           f"w/{name}/{name}_{version}_amd64.deb", digest)
         exe = target / name
         try:
             exe.write_bytes(_extract(package, name))

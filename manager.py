@@ -18,7 +18,7 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import assets
 
-VERSION = "4.1.0"
+VERSION = "4.1.1"
 FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh")
 HOME = Path("/userdata/system")
 BASE = HOME / "sunshine-test"
@@ -169,7 +169,18 @@ def preflight(boot):
     return mode, env
 
 
-def validate_app(app, tmp, env):
+def library_env(directory, env):
+    """Use the same absolute search path during the probe and after activation."""
+    lib = directory / "lib"
+    if not lib.is_dir():
+        return env
+    paths = [str(lib.resolve())]
+    if env.get("LD_LIBRARY_PATH"):
+        paths.append(env["LD_LIBRARY_PATH"])
+    return dict(env, LD_LIBRARY_PATH=os.pathsep.join(paths))
+
+
+def validate_app(app, tmp, env, old=None):
     with app.open("rb") as f:
         header = f.read(20)
     if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
@@ -177,12 +188,27 @@ def validate_app(app, tmp, env):
     app.chmod(0o755)
     test = tmp / "probe"
     test.mkdir()
-    probe = dict(env, HOME=str(test), XDG_CONFIG_HOME=str(test / ".config"))
-    result = sp.run([app, "--version"], env=probe, cwd=test, stdin=sp.DEVNULL,
-                    stdout=sp.PIPE, stderr=sp.STDOUT, timeout=25)
-    if result.returncode:
-        raise RuntimeError("Sunshine --version a échoué. Vérifie FUSE et les bibliothèques.\n"
-                           + result.stdout[-800:].decode(errors="replace"))
+    probe = dict(env, HOME=str(test), XDG_CONFIG_HOME=str(test / ".config"), LC_ALL="C")
+    installed = {}
+    while True:
+        result = sp.run([app, "--version"], env=library_env(app.parent, probe), cwd=test,
+                        stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=25)
+        if result.returncode == 0:
+            return installed
+        message = result.stdout.decode(errors="replace")
+        # A combined X11/Wayland build can require Wayland libraries even on Xorg.
+        # Retry once per known missing object, including transitive dependencies.
+        missing = re.search(r"error while loading shared libraries: ([A-Za-z0-9._+-]+): "
+                            r"cannot open shared object file: No such file or directory", message)
+        if not missing:
+            raise RuntimeError("Sunshine --version a échoué.\n" + message[-800:])
+        name = missing[1]
+        if name not in assets._LIBRARIES:
+            raise RuntimeError(f"Bibliothèque manquante non prise en charge : {name}\n{message[-800:]}")
+        if name in installed:
+            raise RuntimeError(f"Sunshine ne charge pas la copie privée de {name}.\n{message[-800:]}")
+        print(f"Installation privée de {name} et vérification SHA-256…")
+        installed[name] = assets.install_library(app.parent, old, name)
 
 
 def version(value):
@@ -196,6 +222,7 @@ def metadata(folder):
 def prepare(tmp, old, local, mode, env, check=False):
     """Build a complete candidate on the same filesystem without touching the service."""
     previous = metadata(old)
+    libraries = previous.pop("libraries", {})
     if previous and version(previous["integration"]) > version(VERSION):
         raise ValueError("Révision de l'intégration plus ancienne que celle installée.")
     if local:
@@ -211,6 +238,9 @@ def prepare(tmp, old, local, mode, env, check=False):
     print(f"Version proposée : service {VERSION}, Sunshine {info['tag']}.")
     reusable = source.is_file() and assets.sha(source) == info["sha256"]
     unchanged = (old and reusable and info == previous and os.access(old / APP, os.X_OK)
+                 and all(name in assets._LIBRARIES and (old / "lib" / name).is_file()
+                         and assets.sha(old / "lib" / name) == digest
+                         for name, digest in libraries.items())
                  and all((old / f).is_file() and (old / f).read_bytes() == (SRC / f).read_bytes()
                          for f in FILES))
     if check:
@@ -241,7 +271,7 @@ def prepare(tmp, old, local, mode, env, check=False):
             raise ValueError("AppImage locale modifiée ou absente.")
         print("Téléchargement de l'AppImage officielle et vérification SHA-256…")
         assets.fetch(remote["url"], target, sha256=info["sha256"], size=remote["size"])
-    validate_app(target, tmp, env)
+    info["libraries"] = validate_app(target, tmp, env, old)
     (new / "version.json").write_text(json.dumps(info) + "\n")
     return new
 
@@ -508,7 +538,7 @@ def main():
             env = x11_session(env, wait=True)
         else:
             env["PATH"] += os.pathsep + str(SRC / "bin")
-        os.execvpe("bash", ["bash", SRC / "worker.sh", mode], env)
+        os.execvpe("bash", ["bash", SRC / "worker.sh", mode], library_env(SRC, env))
     elif cmd in ("start", "stop", "restart"):
         with lock("service.lock"):
             if cmd != "start":
