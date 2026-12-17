@@ -27,14 +27,20 @@ def valid_edid(data):
             and all(sum(data[i:i+128]) % 256 == 0 for i in range(0, len(data), 128)))
 
 
-def hdmi_name(report):
+def hdmi_name(report, retained=None):
     lines = [line for line in report.splitlines() if line and not line[0].isspace()]
     if not lines or not re.match(r"Screen 0: .*current (320 x 200|1920 x 1080),", lines[0]):
         raise RuntimeError("Taille de bureau inattendue.")
     names = []
     for line in lines[1:]:
-        if not re.fullmatch(r"\S+ disconnected(?: primary)?(?: \([^)]*\))?\s*", line):
-            raise RuntimeError("Une sortie est encore active ou son état est inconnu.")
+        idle = re.fullmatch(r"\S+ disconnected(?: primary)?(?: \([^)]*\))?\s*", line)
+        # A switch can drop the EDID but leave the CRTC on. Only accept this
+        # exact origin, mode and zero physical size on the captured connector.
+        stale = (retained and "current 1920 x 1080," in lines[0] and re.fullmatch(
+            re.escape(retained) + r" disconnected(?: primary)? 1920x1080\+0\+0"
+            r" \(normal left inverted right x axis y axis\) 0mm x 0mm\s*", line))
+        if not (idle or stale):
+            raise RuntimeError(f"Sortie active ou état inattendu. {line}")
         if re.fullmatch(r"HDMI-(?:A-)?\d+", line.split()[0]):
             names.append(line.split()[0])
     if len(names) != 1:
@@ -69,6 +75,22 @@ def run(*args):
 
 def query():
     return run("xrandr", "--query")
+
+
+def check_output(status, port):
+    report = query()
+    if status.read_text().strip() != "disconnected" or (Path(port) / "edid").read_bytes():
+        raise RuntimeError("Le pilote détecte encore un écran. Reviens sur Windows avant le test.")
+    retained = None
+    expected = Path(port).name.split("-", 1)[1].replace("HDMI-A-", "HDMI-")
+    if re.search(r"^" + re.escape(expected) + r" disconnected(?: primary)? 1920x1080\+0\+0 ", report, re.M):
+        monitors = run("xrandr", "--listactivemonitors").splitlines()
+        if (len(monitors) != 2 or monitors[0] != "Monitors: 1"
+                or monitors[1].split()[-1:] != [expected]
+                or (Path(port) / "enabled").read_text().strip() != "enabled"):
+            raise RuntimeError("Le moniteur conservé par Xorg ne correspond pas au port capturé.")
+        retained = expected
+    return hdmi_name(report, retained), bool(retained)
 
 
 def inspect_screen(name):
@@ -169,9 +191,9 @@ def undo(root):
     print("Surcharge retirée, détection HDMI automatique rétablie.")
     report = query()
     name = info["name"]
-    if status.read_text().strip() == "disconnected" and re.search(
+    if (not info.get("retained") and status.read_text().strip() == "disconnected" and re.search(
             "^" + re.escape(name) + r" disconnected\b", report, re.M
-    ) and not re.search(r"^\S+ (connected|unknown)\b", report, re.M):
+    ) and not re.search(r"^\S+ (connected|unknown)\b", report, re.M)):
         run("xrandr", "--output", name, "--off", "--fb", "1920x1080")
     else:
         print("Si la détection tarde, rebascule sur l'écran HDMI ou redémarre Batocera.")
@@ -186,12 +208,10 @@ def apply(root, port, data):
     if ((FIRMWARE.exists() and FIRMWARE.read_text().strip())
             or force.read_text().strip() != "unspecified" or override.read_bytes()):
         raise RuntimeError("Un forçage ou un EDID personnalisé existe déjà. Aucun changement.")
-    name = hdmi_name(query())
-    if status.read_text().strip() != "disconnected":
-        raise RuntimeError("Reviens sur Windows avant le test.")
+    name, retained = check_output(status, port)
     print(f"EDID validé ({len(data)} octets). Essai de {name} en 1080p60.", flush=True)
     with STATE.open("x") as f:
-        json.dump(dict(port=port, name=name, digest=hashlib.sha256(data).hexdigest()), f)
+        json.dump(dict(port=port, name=name, retained=retained, digest=hashlib.sha256(data).hexdigest()), f)
     try:
         write(override, data)
         if override.read_bytes() != data or status.read_text().strip() != "disconnected":
@@ -205,7 +225,9 @@ def apply(root, port, data):
                 break
             time.sleep(1)
         else:
-            raise RuntimeError("Aucun mode 1080p60 annoncé par Xorg.")
+            summary = [line for line in report.splitlines()
+                       if line.startswith(name + " ") or line.lstrip().startswith("1920x1080 ")]
+            raise RuntimeError(f"Aucun mode 1080p60 annoncé par Xorg. {' '.join(summary)[:350]}")
         run("xrandr", "--output", name, "--mode", "1920x1080", "--rate", "60", "--primary")
         time.sleep(6)  # let the Batocera hotplug handler and ES settle
         inspect_screen(name)

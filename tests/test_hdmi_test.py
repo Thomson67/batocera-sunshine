@@ -11,6 +11,8 @@ SCREEN = "Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 1638
 ROTATION = "(normal left inverted right x axis y axis)"
 EMPTY = (SCREEN + f"DP-1 disconnected {ROTATION}\nHDMI-1 disconnected {ROTATION}\n"
          + "".join(f"DP-{n} disconnected {ROTATION}\n" for n in range(2, 9)))
+RETAINED = EMPTY.replace(f"HDMI-1 disconnected {ROTATION}",
+                         f"HDMI-1 disconnected 1920x1080+0+0 {ROTATION} 0mm x 0mm")
 ACTIVE = (SCREEN + f"DP-1 disconnected {ROTATION}\n"
           f"HDMI-1 connected primary 1920x1080+0+0 {ROTATION} 543mm x 302mm\n"
           "   3840x2160     30.00   24.00\n"
@@ -68,6 +70,9 @@ class HoldTest(unittest.TestCase):
         self.status, self.override, self.force = (
             self.port / x for x in ("status", "edid_override", "force"))
         self.status.write_text("disconnected")
+        (self.port / "edid").touch()
+        (self.port / "enabled").write_text("disabled")
+        self.before = EMPTY
         self.force.write_text("unspecified")
         self.override.touch()
         self.state = self.root / "active.json"
@@ -91,7 +96,7 @@ class HoldTest(unittest.TestCase):
 
     def run_video(self, *args):
         if args == ("xrandr", "--query"):
-            return ACTIVE if self.force.read_text() == "on" else EMPTY
+            return ACTIVE if self.force.read_text() == "on" else self.before
         if args == ("batocera-resolution", "currentResolution"):
             return "" if self.bad_mode else "1920x1080"
         if args == ("xrandr", "--listactivemonitors"):
@@ -117,6 +122,33 @@ class HoldTest(unittest.TestCase):
         self.assertEqual(self.override.read_bytes(), edid())
         hdmi_test.undo(self.root)
         self.check_restored()
+
+    def test_retained_hdmi_crtc(self):
+        self.before = RETAINED
+        (self.port / "enabled").write_text("enabled")
+        self.apply()
+        self.assertEqual(self.override.read_bytes(), edid())
+        hdmi_test.undo(self.root)
+        self.assertEqual(self.events[-2:], [b"reset", b"detect"])
+
+    def test_retained_geometry_requires_matching_empty_hdmi(self):
+        self.before = RETAINED
+        with self.assertRaises(RuntimeError):
+            self.apply()
+        (self.port / "enabled").write_text("enabled")
+        (self.port / "edid").write_bytes(edid())
+        with self.assertRaises(RuntimeError):
+            self.apply()
+        (self.port / "edid").write_bytes(b"")
+        for report in (RETAINED.replace("0mm x 0mm", "543mm x 302mm"),
+                       RETAINED.replace("1920x1080+0+0", "1920x1080+1+0"),
+                       RETAINED.replace("HDMI-1", "HDMI-2"),
+                       RETAINED.replace("DP-1 disconnected", "DP-1 connected"),
+                       RETAINED.replace("DP-1 disconnected", "DP-1 disconnected 1920x1080+0+0")):
+            self.before = report
+            with self.assertRaises(RuntimeError):
+                self.apply()
+        self.assertEqual(self.events, [])
 
     def test_rollback_after_failed_verification(self):
         self.bad_mode = True
