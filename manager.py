@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess as sp
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -19,10 +20,16 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import assets
 
-VERSION = "4.1.4"
-FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh")
+VERSION = "4.2.0"
+X11_TOOL = "tools/headless_x11.py"
+DISPLAY_TOOLS = (X11_TOOL, "tools/drm_outputs.py", "tools/fallback_edid.py")
+FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh", *DISPLAY_TOOLS)
 HOME = Path("/userdata/system")
 BASE = HOME / "sunshine-test"
+HDMI_PROFILE = BASE / "hdmi-profile.json"
+HDMI_OFF = BASE / "hdmi-auto.off"
+DRM = Path("/sys/class/drm")
+HDMI_STATE = Path("/run/sunshine-hdmi/active.json")
 SERVICE = HOME / "services/SUNSHINE"
 CURRENT, PREVIOUS = BASE / "current", BASE / "previous"
 RELEASES = BASE / "releases"
@@ -132,6 +139,11 @@ def serve():
     config = config_path(SRC)
     argv = [SRC / APP, config]
     try:
+        if (HOME / ".config/sunshine/apps.json").is_file() and not hdmi_disabled():
+            repair_batocera(legacy_only=True)
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        print(f"Vignette BATOCERA conservée ({exc}).")
+    try:
         urls, option = web_origins(config, wait=True)
         if option:
             argv.append(option)
@@ -163,21 +175,20 @@ def detect_backend():
 def environment(mode):
     env = dict(os.environ, HOME=str(HOME), XDG_CONFIG_HOME=str(HOME / ".config"),
                XDG_RUNTIME_DIR="/run")
+    drivers = [p for p in VA_DIRS if any(Path(p).glob("*_drv_video.so"))]
+    if drivers:
+        env.setdefault("LIBVA_DRIVERS_PATH", os.pathsep.join(drivers))
     if mode == "x11":
         env.pop("WAYLAND_DISPLAY", None)
         env.pop("DISPLAY", None)  # never use an SSH-forwarded display
         env.pop("XAUTHORITY", None)
         env["XDG_SESSION_TYPE"] = "x11"
-        drivers = [p for p in VA_DIRS if any(Path(p).glob("*_drv_video.so"))]
-        if drivers:
-            env.setdefault("LIBVA_DRIVERS_PATH", os.pathsep.join(drivers))
         return env
-    driver = next((p for p in VA_DIRS
-                   if (Path(p) / "radeonsi_drv_video.so").is_file()), None)
-    if not driver:
-        raise RuntimeError("Pilote AMD VA-API radeonsi absent de Batocera.")
-    return dict(env, WAYLAND_DISPLAY="wayland-0", LIBVA_DRIVER_NAME="radeonsi",
-                LIBVA_DRIVERS_PATH=driver)
+    # Keep the working AMD path on AMD-only hosts. Let Sunshine probe other GPUs.
+    names = {p.name for d in drivers for p in Path(d).glob("*_drv_video.so")}
+    if names == {"radeonsi_drv_video.so"}:
+        env.setdefault("LIBVA_DRIVER_NAME", "radeonsi")
+    return dict(env, WAYLAND_DISPLAY="wayland-0", XDG_SESSION_TYPE="wayland")
 
 
 def x11_environment(env, pid):
@@ -217,8 +228,9 @@ def x11_session(env, wait=False):
     while True:
         pid = sp.run(["pgrep", "-o", "-f", r"(^|/)emulationstation( |$)"],
                      capture_output=True, text=True).stdout.strip()
-        if pid.isdecimal() and is_running("Xorg|X"):
-            session = x11_environment(env, pid)
+        if is_running("Xorg|X") and not is_running("labwc"):
+            # Some headless boots have a ready X server before ES can open a window.
+            session = x11_environment(env, pid if pid.isdecimal() else "0")
             try:
                 query = xrandr(session, "--query")
                 if query.returncode == 0:
@@ -270,6 +282,131 @@ def x11_headless(env, report):
             print("Bureau Xorg vérifié en 1920x1080.")
     except (OSError, sp.SubprocessError) as exc:
         print(f"Redimensionnement Xorg indisponible ({exc}). Poursuite du démarrage.")
+
+
+def active_display():
+    try:
+        info = json.loads(HDMI_STATE.read_bytes())
+        digest = info["digest"]
+        port = Path(info["port"])
+        if (port.parent == DRM and re.fullmatch(r"card\d+-(?:HDMI-A|DP)-\d+", port.name)
+                and re.fullmatch(r"[a-f0-9]{64}", digest)
+                and info.get("managed") == "batocera-sunshine-hdmi-v1"
+                and (port / "status").read_text().strip() == "connected"
+                and (port / "enabled").read_text().strip() == "enabled"):
+            return info
+    except (OSError, TypeError, KeyError, ValueError):
+        pass
+    return None
+
+
+def hdmi_call(action, env):
+    sp.run([sys.executable, "-IBu", SRC / X11_TOOL, action], env=env, check=True)
+
+
+def hdmi_disabled():
+    return HDMI_OFF.exists() or (BASE / "x11-headless.off").exists()
+
+
+def hdmi_status():
+    active = active_display()
+    if active:
+        detail = "EDID appliqué" + (" (secours)" if active.get("source") == "fallback" else "")
+        detail += f" | {active.get('name', '')}"
+    elif hdmi_disabled():
+        detail = "Désactivé"
+    elif HDMI_PROFILE.exists():
+        detail = "Profil enregistré | EDID non appliqué"
+    else:
+        detail = "En attente ou indisponible"
+    print(f"Écran virtuel Xorg | Auto {'off' if hdmi_disabled() else 'on'} | {detail}")
+
+
+def hdmi_configure(enable, remember=True):
+    if not enable:
+        if remember:
+            HDMI_OFF.touch()
+        if HDMI_PROFILE.exists() or HDMI_STATE.exists():
+            env = environment("x11")
+            if HDMI_STATE.exists():
+                if detect_backend() != "x11":
+                    raise RuntimeError("Réessaie la désactivation depuis Xorg ou après un redémarrage.")
+                env, _ = x11_session(env)
+            hdmi_call("disable", env)
+    else:
+        if backend(CURRENT) != "x11" or detect_backend() != "x11":
+            raise RuntimeError("L'option HDMI nécessite le service Xorg natif.")
+        env, _ = x11_session(environment("x11"))
+        HDMI_OFF.unlink(missing_ok=True)
+        if hdmi_disabled():
+            raise RuntimeError("Le fichier x11-headless.off désactive l'affichage sans écran.")
+        hdmi_call("auto", env)
+    hdmi_status()
+
+
+def drm_snapshot():
+    """Observe plug and modeset changes without querying Xorg on a timer."""
+    try:
+        return tuple((str(p), (p / "status").read_text().strip(), (p / "enabled").read_text().strip())
+                     for p in sorted(DRM.glob("card*-*")) if "-Writeback-" not in p.name
+                     and (p / "status").is_file())
+    except OSError:
+        return None  # a device may disappear in the middle of a scan
+
+
+def game_running():
+    return sp.run(["pgrep", "-f", r"(^|/)emulatorlauncher( |$)"],
+                  stdout=sp.DEVNULL).returncode == 0
+
+
+def hdmi_try(env):
+    try:
+        hdmi_call("auto", env)
+    except (OSError, RuntimeError, sp.SubprocessError) as exc:
+        print(f"Écran virtuel Xorg indisponible ({exc}). Démarrage de Sunshine maintenu.")
+
+
+def hdmi_watch(parent, previous, env):
+    # React once to each stable change, never retry modesets in a loop.
+    while os.getppid() == parent:
+        time.sleep(3)
+        current = drm_snapshot()
+        if current is None or current == previous:
+            continue
+        if hdmi_disabled():
+            previous = current
+            continue
+        time.sleep(4)  # let Batocera finish its hotplug handler
+        if (os.getppid() != parent or hdmi_disabled()
+                or current != drm_snapshot() or game_running()):
+            continue
+        hdmi_try(env)
+        if not HDMI_STATE.exists():
+            try:
+                fresh = xrandr(env, "--query")
+                if not fresh.returncode:
+                    x11_headless(env, fresh.stdout)
+            except (OSError, sp.SubprocessError) as exc:
+                print(f"Écran Xorg indisponible ({exc}).")
+        previous = current
+
+
+def hdmi_start(env):
+    snapshot = drm_snapshot()
+    if not hdmi_disabled() and (snapshot or HDMI_STATE.exists()):
+        if game_running():
+            snapshot = None  # defer until the launcher exits
+        else:
+            hdmi_try(env)
+    try:
+        parent = os.getpid()
+        if os.fork() == 0:
+            try:
+                hdmi_watch(parent, snapshot, env)
+            finally:
+                os._exit(0)
+    except OSError as exc:
+        print(f"Surveillance Xorg indisponible ({exc}).")
 
 
 # S12populateshare runs before S31emulationstation starts Xorg. The regular
@@ -460,13 +597,16 @@ def preflight(boot):
         raise RuntimeError("Aucun périphérique de rendu DRM.")
     if shutil.which("vainfo"):
         for device in devices:
-            result = sp.run(["vainfo", "--display", "drm", "--device", device], env=env,
-                            capture_output=True, timeout=12)
+            try:
+                result = sp.run(["vainfo", "--display", "drm", "--device", device], env=env,
+                                capture_output=True, timeout=12)
+            except (OSError, sp.TimeoutExpired):
+                continue
             if result.returncode == 0 and re.search(rb"VAProfileH264[^\n]*VAEntrypointEncSlice",
                                                     result.stdout + result.stderr):
                 break
         else:
-            raise RuntimeError("vainfo ne détecte aucun encodeur H.264 AMD VA-API.")
+            print("H.264 VA-API non détecté. Sunshine cherchera un encodeur disponible.")
     return mode, env
 
 
@@ -520,12 +660,39 @@ def metadata(folder):
     return json.loads((folder / "version.json").read_bytes()) if folder else {}
 
 
+def include_display_tools():
+    # Older installers extract a fixed set of six files. Read the new helper
+    # from that same archive so updates never mix revisions or need a second fetch.
+    for name in DISPLAY_TOOLS:
+        include_display_tool(name)
+
+
+def include_display_tool(name):
+    helper = SRC / name
+    if not helper.is_file():
+        try:
+            with tarfile.open(SRC / "main.tar.gz", "r:gz") as archive:
+                member = archive.getmember("batocera-sunshine-main/" + name)
+                if not member.isfile() or not 0 < member.size <= 262144:
+                    raise ValueError("Module HDMI invalide.")
+                helper.parent.mkdir(exist_ok=True)
+                with archive.extractfile(member) as source, helper.open("xb") as target:
+                    shutil.copyfileobj(source, target)
+        except (tarfile.TarError, EOFError, KeyError) as exc:
+            raise RuntimeError("Module HDMI manquant dans la mise à jour.") from exc
+    try:
+        compile(helper.read_bytes(), str(helper), "exec")
+    except SyntaxError as exc:
+        raise ValueError(f"Module HDMI invalide ({exc}).") from exc
+
+
 def prepare(tmp, old, local, mode, env, check=False):
     """Build a complete candidate on the same filesystem without touching the service."""
     previous = metadata(old)
     libraries = previous.pop("libraries", {})
     if previous and version(previous["integration"]) > version(VERSION):
         raise ValueError("Révision de l'intégration plus ancienne que celle installée.")
+    include_display_tools()
     if local:
         source = Path(local).resolve(strict=True)
         remote = {"tag": "local", "sha256": assets.sha(source)}
@@ -559,6 +726,7 @@ def prepare(tmp, old, local, mode, env, check=False):
         print("Déjà à jour.")
         return
     for name in FILES:
+        (new / name).parent.mkdir(exist_ok=True)
         shutil.copyfile(SRC / name, new / name)
         if name.endswith(".sh") or name == "SUNSHINE":
             sp.run(["bash", "-n", new / name], check=True)
@@ -809,6 +977,8 @@ def rollback():
     if not PREVIOUS.is_dir():
         raise RuntimeError("Aucune version précédente gérée.")
     old, target = CURRENT.resolve(), PREVIOUS.resolve()
+    if (HDMI_PROFILE.exists() or HDMI_STATE.exists()) and not (target / "tools/drm_outputs.py").is_file():
+        hdmi_configure(False, remember=False)
     if version(metadata(target)["integration"]) < (4, 1, 4) and xorg_60_installed():
         configure_xorg_60(False)
     active = running()
@@ -822,9 +992,11 @@ def rollback():
     print("Version précédente rétablie.")
 
 
-def repair_batocera():
-    """Opt-in repair of the old BATOCERA tile. Never run from an automatic update."""
+def repair_batocera(legacy_only=False):
+    """Only migrate the exact old BATOCERA tile unattended, before Sunshine starts."""
     path = HOME / ".config/sunshine/apps.json"
+    if path.is_symlink():
+        raise RuntimeError("Lien vers une autre liste d'applications.")
     settings = sunshine_settings(config_path(CURRENT))
     if settings.get("file_apps", str(path)) not in (str(path), "apps.json") or path.is_symlink():
         raise RuntimeError("Liste d'applications personnalisée. Aucun changement.")
@@ -835,6 +1007,8 @@ def repair_batocera():
                    for app in data["apps"])):
         raise ValueError("Format apps.json inattendu. Aucun changement.")
     tiles = [app for app in data["apps"] if app["name"] == "BATOCERA"]
+    if not tiles and legacy_only:
+        return
     if len(tiles) != 1:
         raise RuntimeError("Impossible d'identifier une vignette BATOCERA unique. Aucun changement.")
     app = tiles[0]
@@ -842,6 +1016,10 @@ def repair_batocera():
     if not isinstance(commands, list):
         raise ValueError("Format prep-cmd inattendu. Aucun changement.")
     legacy = "xrandr --output HDMI-1 --mode 1920x1080"
+    icon = HOME / "pro/sunshine/extras/batocera.png"
+    if legacy_only and (app.get("image-path") != str(icon) or len(commands) != 1
+                        or app.get("cmd") or app.get("detached")):
+        return
     keep = [cmd for cmd in commands if not (
         isinstance(cmd, dict) and cmd.get("do") == cmd.get("undo") == legacy
         and cmd.keys() <= {"do", "undo", "elevated"})]
@@ -854,7 +1032,6 @@ def repair_batocera():
         del app["prep-cmd"]
     # Sunshine already uses its default icon when this old PNG is missing.
     # Omitting it keeps the same generated app ID in Moonlight.
-    icon = HOME / "pro/sunshine/extras/batocera.png"
     if app.get("image-path") == str(icon) and not icon.exists():
         del app["image-path"]
     backups = BASE / "app-backups"
@@ -864,7 +1041,7 @@ def repair_batocera():
         candidate = Path(tmp) / "apps.json"
         candidate.write_text(json.dumps(data, ensure_ascii=False, indent=4, allow_nan=False) + "\n")
         shutil.copymode(path, candidate)
-        active = running()
+        active = not legacy_only and running()
         if active:
             stop()
         try:
@@ -904,7 +1081,9 @@ def main():
         env = environment(mode)
         if mode == "x11":
             env, report = x11_session(env, wait=True)
-            x11_headless(env, report)
+            hdmi_start(env)
+            if not active_display() and not game_running():
+                x11_headless(env, report)
         else:
             env["PATH"] += os.pathsep + str(SRC / "bin")
         os.execvpe("bash", ["bash", SRC / "worker.sh", mode], library_env(SRC, env))
@@ -917,6 +1096,9 @@ def main():
     elif cmd == "auto" and args in (["on"], ["off"]):
         with lock("service.lock"):
             auto(args == ["on"])
+    elif cmd == "hdmi" and args in (["on"], ["off"]):
+        with lock("update.lock"), lock("service.lock"):
+            hdmi_configure(args == ["on"])
     elif cmd == "xorg-60" and args in (["on"], ["off"]):
         with lock("update.lock"), lock("service.lock"):
             if args == ["on"]:
@@ -931,6 +1113,7 @@ def main():
               f"Auto {'off' if OFF.exists() else 'on'} | Capture {backend(CURRENT)} | PID {pid or 'inactif'}")
         if backend(CURRENT) == "x11":
             xorg_60_status()
+            hdmi_status()
         if pid and WEB.is_file():
             for url in WEB.read_text().splitlines():
                 print(f"Appairage Moonlight : {url}/pin")
@@ -943,6 +1126,8 @@ def main():
             rollback()
     elif cmd == "uninstall":
         with lock("update.lock"), lock("service.lock"):
+            if HDMI_PROFILE.exists() or HDMI_STATE.exists():
+                hdmi_configure(False, remember=False)
             if xorg_60_installed():
                 configure_xorg_60(False)
             stop()
@@ -951,7 +1136,7 @@ def main():
             print("Service supprimé. Configuration, appairages et versions conservés.")
     else:
         sys.exit(f"Usage : {SERVICE} start|stop|restart|status|check|update|auto on|auto off|"
-                 "xorg-60 on|xorg-60 off|repair-batocera|rollback|uninstall")
+                 "hdmi on|hdmi off|xorg-60 on|xorg-60 off|repair-batocera|rollback|uninstall")
 
 
 if __name__ == "__main__":

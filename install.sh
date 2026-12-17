@@ -6,6 +6,7 @@ case ${1:-} in
   -h|--help)
     echo "Usage: bash install.sh [--local] [--no-auto] [--xorg-60] [/chemin/vers/Sunshine.AppImage]"
     echo "--local en premier pour installer les scripts depuis une copie du dépôt."
+    echo "La gestion de l’affichage sans écran est automatique sous Xorg et labwc."
     echo "--xorg-60 ajoute -fakescreenfps 60 au démarrage de Xorg via /boot/postshare.sh."
     echo "Redémarrage de Batocera nécessaire pour appliquer cette option."
     exit 0 ;;
@@ -30,7 +31,8 @@ import tarfile
 import tempfile
 
 url = "https://codeload.github.com/Thomson67/batocera-sunshine/tar.gz/refs/heads/main"
-files = ("manager.py", "assets.py", "worker.sh", "SUNSHINE", "sunshine.conf.example", "install.sh")
+files = ("manager.py", "assets.py", "worker.sh", "SUNSHINE", "sunshine.conf.example", "install.sh",
+         "tools/headless_x11.py", "tools/drm_outputs.py", "tools/fallback_edid.py")
 args = sys.argv[1:]
 action = "install"
 if args and args[0] in ("--update", "--auto-update", "--check"):
@@ -48,6 +50,7 @@ try:
                 item = package.getmember("batocera-sunshine-main/" + name)
                 if not item.isfile() or not 0 < item.size <= 262144:
                     raise ValueError(f"Fichier invalide dans le dépôt : {name}")
+                (root / name).parent.mkdir(exist_ok=True)
                 with package.extractfile(item) as src, (root / name).open("xb") as dst:
                     shutil.copyfileobj(src, dst)
         sys.exit(subprocess.call([sys.executable, "-IBu", root / "manager.py", action, *args]))

@@ -2,26 +2,24 @@
 
 [English quick start](#english-quick-start)
 
-Diffuse EmulationStation et tes jeux vers Moonlight sur un autre PC. Depuis la v4.1, une seule commande installe le profil correspondant à la session graphique de Batocera.
+Diffuse EmulationStation et tes jeux vers Moonlight sur un autre PC. Depuis la **v4.2.0**, la même commande prépare l’affichage sous Xorg et sous Wayland avec labwc. Tu peux commencer avec le moniteur éteint, sans commutateur HDMI et sans capture préalable.
 
-| Session | Écran diffusé | Encodage |
-| --- | --- | --- |
-| Xorg | Bureau X11 existant, avec passage de 320 × 200 à 1920 × 1080 si toutes les sorties sont déconnectées | Sunshine choisit un encodeur disponible |
-| Wayland avec labwc | Écran virtuel `SUNSHINE` en 1920 × 1080 à 60 Hz, utilisable même sans HDMI | AMD VA-API |
+| Session | Comportement automatique |
+| --- | --- |
+| Xorg | Utilise l’écran actif et mémorise son profil localement. Sans écran, tente de présenter à Batocera une sortie HDMI ou DisplayPort en 1080p60. |
+| Wayland avec labwc | Crée et surveille l’écran virtuel `SUNSHINE` en 1080p60, même si EmulationStation attend une sortie pour démarrer. |
 
-**Sous Xorg**, le service peut diffuser le bureau même si le commutateur HDMI déconnecte le vidéoprojecteur. Avec plusieurs écrans, contrôle le bureau diffusé avant de jouer. Tu peux choisir un connecteur dans les paramètres vidéo de Sunshine.
-
-Projet communautaire indépendant de [Batocera](https://batocera.org/) et de [Sunshine](https://github.com/SunshineStream/Sunshine). Le service d’origine a fonctionné sur une Radeon RX 9070 XT. Le nouvel installateur v4 a été testé en simulation. La validation sur machine réelle reste à faire.
+Projet communautaire indépendant de [Batocera](https://batocera.org/) et de [Sunshine](https://github.com/SunshineStream/Sunshine). Les essais sur machine ont porté sur la sortie labwc d’une Radeon RX 9070 XT et le maintien HDMI avec le profil réel d’un écran sur Radeon 780M. L’automatisation de la v4.2.0, y compris le premier démarrage sans écran, a été vérifiée en simulation.
 
 ## Installation en une commande
 
-Sur **Batocera x86_64 43/44**, attends que le menu d’EmulationStation soit chargé. Connecte-toi en SSH en root, puis colle cette ligne. Si tu migres depuis la v3, quitte d’abord la session Moonlight.
+Sur **Batocera x86_64 43/44**, laisse démarrer la session graphique. L’écran peut rester éteint. Connecte-toi en SSH en root, puis colle cette ligne. Pour une mise à jour, quitte d’abord le jeu et la session Moonlight.
 
 ```bash
 f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Thomson67/batocera-sunshine/main/install.sh -o "$f" && bash "$f" && rm -f "$f"
 ```
 
-La même commande installe le service sur un deuxième PC ou migre la v3 sur le premier. L’installation standard se fait sans clonage Git, transfert d’AppImage ni redémarrage du PC. Le service démarre en arrière-plan et se relancera avec Batocera. Si tu utilises Xorg sans écran, consulte [le réglage à 60 images/s](#xorg-sans-écran-à-60-images-par-seconde).
+La même commande installe le service sur un deuxième PC ou migre la v3 sur le premier. L’installation standard se fait sans clonage Git, transfert d’AppImage ni redémarrage du PC. Le service démarre en arrière-plan et se relancera avec Batocera.
 
 1. Consulte `/userdata/system/services/SUNSHINE status`. La mention `Capture x11` indique Xorg et `Capture wlr` indique Wayland. Le PID correspond au processus de démarrage, qui peut encore préparer le serveur web.
 2. Sur Windows, ouvre le lien d’appairage en `https://` affiché par `status`. Privilégie celui avec l’IP locale de Batocera. Si le service vient de démarrer, attends quelques secondes puis relance `status`. Sur une installation neuve, crée tes identifiants Sunshine.
@@ -29,7 +27,22 @@ La même commande installe le service sur un deuxième PC ou migre la v3 sur le 
 
 Sur un nouveau PC, crée un nouvel appairage. Sur le même PC, l’installateur conserve les réglages de chaque profil ainsi que les identifiants, certificats et appairages Moonlight. Il n’envoie aucun de ces fichiers à GitHub. Si tu passes de Xorg à Wayland ou inversement, relance la commande d’installation dans la nouvelle session.
 
-### Xorg sans écran à 60 images par seconde
+### Utilisation sans écran
+
+**Xorg.** Le service observe les changements de connexion. Il évite de changer le mode pendant un jeu et reprend la détection au retour au menu. Si une seule sortie active fournit un profil d’écran (EDID) valide, le service l’enregistre dans `/userdata/system/sunshine-test/hdmi-profile.json`. Le profil reste sur ce PC. Un test HDMI de la v4.1.5 encore actif peut être repris sans couper l’affichage.
+
+Si toutes les sorties sont déconnectées, le service cherche une correspondance fiable entre les connecteurs Xorg et le pilote. Il réutilise le profil de la même carte et du même port, ou génère en mémoire un EDID 1920 × 1080 à 60 Hz. Il vérifie la résolution dans Xorg et dans `batocera-resolution currentResolution`, dont dépend le lancement des jeux. L’installation standard laisse `/boot` et `/usr` intacts.
+
+- Le pilote doit permettre la surcharge EDID par `debugfs` et le forçage de la sortie. Le service essaie les ports HDMI et DisplayPort directs des pilotes `amdgpu`, `i915`, `xe` et `nouveau`. La disponibilité dépend du matériel. Un profil noyau personnalisé, un forçage existant ou une attribution ambiguë peuvent empêcher l’activation.
+- Quand l’écran éteint reste détecté et actif, Xorg garde le mode existant. Si le bureau est à 320 × 200 avec un seul écran détecté sans mode actif, le service essaie son mode 1080p60 annoncé.
+- Le passage en mode virtuel peut faire clignoter l’image ou couper brièvement le flux. Si un autre écran physique devient actif sur un autre port, le service libère sa sortie simulée. Sur le même port, le pilote peut masquer le retour du moniteur et conserver le mode simulé jusqu’au redémarrage ou à la désactivation.
+- Dans `/userdata/system/services/SUNSHINE status`, `EDID appliqué` indique une sortie gérée active et `(secours)` identifie le profil généré. Pour vérifier le résultat écran éteint, ouvre ES dans Moonlight, lance un jeu puis reviens au menu.
+
+**Wayland.** Le service crée la sortie avec labwc. Il vérifie sa présence toutes les cinq secondes et la recrée si elle disparaît. Il laisse les modes des écrans physiques inchangés. Si le compositeur lui-même quitte et que Sunshine s’arrête avec lui, relance le service. Avec plusieurs écrans actifs, les applications peuvent rester sur un autre écran que celui capturé.
+
+### Option de cadence Xorg si le pilote refuse la sortie simulée
+
+La sortie simulée en 1080p60 fonctionne indépendamment de cette option. Le réglage suivant concerne uniquement le bureau de secours sans sortie active.
 
 Quand toutes les sorties sont déconnectées, EmulationStation peut tomber à **1 image/s avec la synchronisation verticale** alors que Moonlight reçoit 60 images/s. Depuis la v4.1.4, tu peux demander à Xorg une cadence de secours de 60 images/s avec `-fakescreenfps 60`. Cette option complète le rétablissement du bureau en 1080p. Elle laisse les modes des écrans physiques et le réglage de synchronisation verticale d’ES inchangés.
 
@@ -68,6 +81,8 @@ Réserve cette fonction à un réseau local de confiance. La protection CSRF res
 | Afficher les versions, le PID, le réglage automatique et les liens d’appairage | `/userdata/system/services/SUNSHINE status` |
 | Chercher les mises à jour sans les installer | `/userdata/system/services/SUNSHINE check` |
 | Mettre à jour maintenant | `/userdata/system/services/SUNSHINE update` |
+| Désactiver la simulation Xorg et supprimer le profil mémorisé | `/userdata/system/services/SUNSHINE hdmi off` |
+| Réactiver la gestion automatique des sorties Xorg | `/userdata/system/services/SUNSHINE hdmi on` |
 | Activer la cadence de secours de Xorg au prochain démarrage | `/userdata/system/services/SUNSHINE xorg-60 on` |
 | Rétablir le comportement d’origine au prochain démarrage | `/userdata/system/services/SUNSHINE xorg-60 off` |
 | Réparer l’ancienne vignette BATOCERA qui force HDMI-1 en 1080p | `/userdata/system/services/SUNSHINE repair-batocera` |
@@ -85,7 +100,7 @@ Une mise à jour manuelle redémarre le service actif uniquement si elle install
 - L’installateur sélectionne l’AppImage x86_64 de la [dernière version stable de Sunshine](https://github.com/SunshineStream/Sunshine/releases/latest) via l’API GitHub. Il vérifie la taille et l’empreinte SHA-256 publiées, contrôle l’architecture et lance `--version` dans un répertoire temporaire. Une AppImage existante dont l’empreinte correspond est réutilisée.
 - **Xorg** utilise `xrandr --query` pour vérifier l’accès à l’écran local d’EmulationStation. Le service récupère `DISPLAY` et, si nécessaire, `XAUTHORITY` à chaque lancement. Il n’installe aucun outil Wayland et ne force aucun pilote AMD.
 - **Bibliothèques de l’AppImage**. Même sous Xorg, le binaire peut demander `libwayland-client.so.0` avant d’ouvrir sa configuration. Depuis la v4.1.1, si `--version` signale une bibliothèque absente, l’installateur vérifie si elle figure dans la liste de `assets.py`. Il télécharge alors le paquet Debian 13 amd64 correspondant, contrôle son SHA-256 et extrait uniquement la bibliothèque dans `current/lib/`. Il relance le test pour détecter les dépendances suivantes. Le service utilise ces fichiers localement, sans modifier `/usr` ni démarrer de compositeur Wayland. Une dépendance inconnue arrête l’installation avant le remplacement du service.
-- **Wayland** requiert labwc et le pilote AMD `radeonsi` avec encodage H.264. L’installateur teste VA-API avec `vainfo` quand disponible. Si `wtype` ou `wlr-randr` manque, il vérifie le SHA-256 du paquet Debian amd64 correspondant, puis extrait uniquement son exécutable dans le dossier privé de la version. Voir [wtype](https://packages.debian.org/trixie/amd64/wtype/download) et [wlr-randr](https://packages.debian.org/trixie/amd64/wlr-randr/download).
+- **Wayland** requiert labwc avec les sorties virtuelles et un périphérique de rendu DRM. Le test VA-API est indicatif. Sur une installation neuve, Sunshine choisit l’encodeur. Les choix enregistrés sont conservés. Si `wtype` ou `wlr-randr` manque, il vérifie le SHA-256 du paquet Debian amd64 correspondant, puis extrait uniquement son exécutable dans le dossier privé de la version. Voir [wtype](https://packages.debian.org/trixie/amd64/wtype/download) et [wlr-randr](https://packages.debian.org/trixie/amd64/wlr-randr/download).
 - Batocera fournit Bash, Python 3, curl, les certificats HTTPS, les utilitaires système, FUSE et les pilotes graphiques. L’installateur tente de charger les modules fournis par le noyau pour `uinput`, `uhid` et `fuse` si les périphériques manquent.
 - `/userdata` doit accepter les liens symboliques et les exécutables, par exemple sur ext4. Prévois de la place pour deux versions installées, la version en préparation et une éventuelle ancienne AppImage v3.
 
@@ -113,17 +128,17 @@ Si le journal indique que `xrandr --output HDMI-1 --mode 1920x1080` échoue avec
 S=/userdata/system/services/SUNSHINE && "$S" update && "$S" repair-batocera
 ```
 
-La mise à jour seule conserve tes applications. La commande `repair-batocera` sauvegarde `apps.json` et retire uniquement la paire de commandes `do` et `undo` qui imposent toutes deux ce mode à la vignette **BATOCERA**. Elle retire aussi la référence à l’ancienne icône `/userdata/system/pro/sunshine/extras/batocera.png` si le fichier manque. Moonlight peut alors afficher une icône générique.
+Au démarrage, la v4.2.0 sauvegarde et corrige automatiquement l’ancienne vignette si elle porte le chemin de l’icône historique, une seule paire de commandes identiques et aucun programme à lancer. Pour les autres variantes, la commande `repair-batocera` sauvegarde `apps.json` et retire uniquement la paire de commandes `do` et `undo` qui imposent toutes deux ce mode à la vignette **BATOCERA**. Elle retire aussi la référence à l’ancienne icône `/userdata/system/pro/sunshine/extras/batocera.png` si le fichier manque. Moonlight peut alors afficher une icône générique.
 
 La réparation redémarre Sunshine s’il était actif. Attends quelques secondes puis rouvre **BATOCERA** dans Moonlight. Les autres applications, les commandes différentes et les appairages restent en place. La commande refuse de modifier une liste externe ou une vignette ambiguë.
 
 ### Image très floue sous Xorg sans écran connecté
 
-Depuis la v4.1.3, si Xorg démarre à son minimum de 320 × 200 avec toutes les sorties déconnectées, le service attend deux secondes et vérifie à nouveau l’affichage. Si la situation persiste et si la taille maximale le permet, il demande `xrandr --fb 1920x1080` et vérifie le résultat avant de lancer Sunshine. Un refus du pilote est consigné dans le journal et Sunshine démarre quand même.
+Si l’activation d’une sortie est impossible et que Xorg reste à son minimum de 320 × 200 avec toutes les sorties déconnectées, le service attend deux secondes et vérifie à nouveau l’affichage. Si la situation persiste et si la taille maximale le permet, il demande `xrandr --fb 1920x1080` et vérifie le résultat avant de lancer Sunshine. Un refus du pilote est consigné dans le journal et Sunshine démarre quand même.
 
-Ce réglage agrandit le bureau X11. Il ne crée ni sortie HDMI ni fréquence de rafraîchissement physique. Le service laisse les écrans connectés et les autres résolutions en place. Il ne surveille pas les changements de source en cours de jeu. Si le bureau retombe à 320 × 200 après une déconnexion, quitte le flux puis lance `batocera-services restart SUNSHINE`.
+Ce réglage agrandit le bureau X11. Il ne crée ni sortie HDMI ni fréquence de rafraîchissement physique. Le service laisse les écrans connectés et les autres résolutions en place. Certains jeux peuvent alors refuser de démarrer. Consulte le journal pour connaître la raison du refus du pilote.
 
-Pour désactiver ce comportement au prochain démarrage, lance `touch /userdata/system/sunshine-test/x11-headless.off`. Supprime ce fichier pour le réactiver.
+Pour désactiver la simulation Xorg et le redimensionnement de secours au prochain démarrage, lance `touch /userdata/system/sunshine-test/x11-headless.off`. Supprime ce fichier pour le réactiver.
 
 ### Écran et fichiers
 
@@ -148,25 +163,27 @@ PATH="$PATH:/userdata/system/sunshine-test/current/bin" XDG_RUNTIME_DIR=/run WAY
 | `/userdata/system/sunshine-test/boot-backups/` | Copies du script `postshare.sh` préexistant avant modification |
 | `/userdata/system/.config/labwc/rc.xml.bak-sunshine-service` | Copie de la configuration labwc avant insertion des raccourcis |
 
-Sous Wayland, Batocera peut régénérer `rc.xml` au démarrage. Le service attend labwc et EmulationStation, restaure les raccourcis **Ctrl + Alt + F11** (créer) et **Ctrl + Alt + F12** (supprimer), puis vérifie la stabilité de l’écran virtuel `SUNSHINE`. Un raccourci en conflit bloque l’ajout. Consulte le journal en cas d’échec. La désinstallation laisse l’écran virtuel actif jusqu’à sa suppression manuelle ou au redémarrage du compositeur.
+Sous Wayland, Batocera peut régénérer `rc.xml` au démarrage. Le service attend labwc, restaure les raccourcis **Ctrl + Alt + F11** (créer) et **Ctrl + Alt + F12** (supprimer), puis vérifie la stabilité de l’écran virtuel `SUNSHINE`. Un raccourci en conflit bloque l’ajout. Consulte le journal en cas d’échec. La désinstallation laisse l’écran virtuel actif jusqu’à sa suppression manuelle ou au redémarrage du compositeur.
 
 Le mode virtuel ne maintient pas la connexion HDMI physique du projecteur. La fluidité dépend aussi du réseau et de l’affichage du client. L’ordre des manettes reste celui d’EmulationStation.
 
 ## English quick start
 
-For **Batocera 43/44 x86_64**, wait for EmulationStation, then run the [one-line installer](#installation-en-une-commande) as root over SSH. The original AMD setup worked on a Radeon RX 9070 XT. The new installer has been tested with simulated devices and downloads.
+On **Batocera 43/44 x86_64**, let the graphics session start and run the [one-line installer](#installation-en-une-commande) as root over SSH. The original AMD setup worked on a Radeon RX 9070 XT. The new installer has been tested with simulated devices and downloads.
 
-The installer fetches the latest stable Sunshine AppImage, checks its SHA-256, enables the service and starts it in the background. Xorg uses `xrandr` and captures the existing desktop, so HDMI disconnection can affect streaming. Wayland uses labwc and AMD VA-API with a virtual 1080p60 display. Missing `wtype` and `wlr-randr` tools are installed locally only for Wayland. Both profiles need FUSE and a filesystem supporting symlinks. Existing settings and pairings are preserved. Open `https://YOUR-BATOCERA-IP:47990` to create credentials and pair Moonlight.
+The installer fetches the latest stable Sunshine AppImage, checks its SHA-256, enables the service and starts it in the background. The same command works with the monitor off. Under Wayland, the service creates and monitors a virtual 1080p60 labwc output. New configurations allow Sunshine to choose the encoder. Missing `wtype` and `wlr-randr` tools are installed locally only for Wayland. Both profiles need FUSE and a filesystem supporting symlinks. Existing settings and pairings are preserved. Open `https://YOUR-BATOCERA-IP:47990` to create credentials and pair Moonlight.
 
 The AppImage may require `libwayland-client.so.0` even on Xorg. Starting with v4.1.1, the installer handles known missing libraries using SHA-256-verified Debian packages. Private copies stay inside each release. System libraries remain untouched.
 
-Starting with v4.1.3, the Xorg service checks twice for a 320×200 minimum desktop with all outputs disconnected. If supported, it requests a 1920×1080 desktop at startup using `xrandr --fb`. This does not enable a physical output or set a refresh rate. Connected screens and other desktop sizes are left alone. To opt out, create `/userdata/system/sunshine-test/x11-headless.off`.
+Since v4.2.0, Xorg automatically learns an attached display’s EDID locally. If no screen is detected, it tries the saved EDID on the matching GPU and connector or a generated 1080p60 profile, even on first boot. This requires a compatible HDMI or DP port, a DRM driver supporting overrides and access to `debugfs`. Hotplug changes are handled outside games. A screen reconnected on the same forced port may retain the virtual mode. Run `/userdata/system/services/SUNSHINE hdmi off` to release it and remove the saved profile. Use `hdmi on` to re-enable automatic detection.
+
+If no output can be activated, the Xorg service checks twice for a 320×200 minimum desktop with all outputs disconnected. If supported, it requests a 1920×1080 desktop at startup using `xrandr --fb`. This does not enable a physical output or set a refresh rate. Connected screens and other desktop sizes are left alone. To opt out, create `/userdata/system/sunshine-test/x11-headless.off`.
 
 If EmulationStation drops to 1 FPS with VSync and no monitor, v4.1.4 adds an optional `--xorg-60` installer flag. On an existing Xorg installation, run `/userdata/system/services/SUNSHINE update` followed by `/userdata/system/services/SUNSHINE xorg-60 on`. This backs up any existing `/boot/postshare.sh` and adds a block to pass `-fakescreenfps 60` to Xorg through a temporary `xserverrc`. Reboot Batocera, then check `status` for `Configuré oui | Actif oui`. To undo, run `/userdata/system/services/SUNSHINE xorg-60 off` and reboot. Updates never opt you in.
 
 Starting with v4.1.2, `/userdata/system/services/SUNSHINE status` shows local HTTPS pairing links. The service combines the host’s private LAN addresses and local names with configured CSRF origins at startup. Restart the service after an address change. On an untrusted network, create `/userdata/system/sunshine-test/lan-origins.off` and restart the service to opt out.
 
-If a legacy **BATOCERA** tile fails because its startup and exit commands both force HDMI-1 to 1920×1080 with `xrandr`, run `/userdata/system/services/SUNSHINE repair-batocera` after updating. This optional command backs up `apps.json`, removes that command pair and a missing legacy icon reference, and restarts the service if active.
+The service backs up and migrates the original **BATOCERA** tile with the legacy icon and identical HDMI-1 commands at startup. If another legacy **BATOCERA** tile fails because its startup and exit commands both force HDMI-1 to 1920×1080 with `xrandr`, run `/userdata/system/services/SUNSHINE repair-batocera` after updating. This optional command backs up `apps.json`, removes that command pair and a missing legacy icon reference, and restarts the service if active.
 
 Automatic updates run at service start at most once every 24 hours. Updates trust and execute this repository’s `main` branch as root. To opt out during installation use `bash "$f" --no-auto` instead of `bash "$f"`. Run `/userdata/system/services/SUNSHINE` with `status`, `check`, `update`, `auto off`, `auto on`, `rollback` or `uninstall`. Manual updates restart a running service if something changed. Rollback pauses automatic updates. Configuration and pairing data stay in place.
 

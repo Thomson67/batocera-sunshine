@@ -1,6 +1,5 @@
-# Sunshine configuration for Batocera labwc/Wayland + AMD VA-API
+# Batocera labwc/Wayland. Sunshine probes available encoders.
 capture = wlr
-encoder = vaapi
 output_name = SUNSHINE
 sunshine_name = BATOCERA
 locale = fr

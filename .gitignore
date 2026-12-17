@@ -6,6 +6,10 @@ app-backups/
 boot-backups/
 lan-origins.off
 x11-headless.off
+hdmi-profile.json
+hdmi-auto.off
+hdmi-source/
+edid.bin
 *.log
 *.pid
 *.AppImage

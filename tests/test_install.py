@@ -62,10 +62,13 @@ cp "$FIXTURE/$f" "$2"''')
             '<keybind key="C-A-F11"><action name="VirtualOutputAdd" output_name="SUNSHINE"/></keybind>'
             '<keybind key="C-A-F12"><action name="VirtualOutputRemove" output_name="SUNSHINE"/></keybind>'
             '</keyboard></labwc_config>')
-        for name in ("manager.py", "install.sh", "assets.py", "worker.sh", "sunshine.conf.example", "SUNSHINE"):
+        (self.src / "tools").mkdir()
+        for name in ("manager.py", "install.sh", "assets.py", "worker.sh", "sunshine.conf.example", "SUNSHINE",
+                     "tools/headless_x11.py", "tools/drm_outputs.py", "tools/fallback_edid.py"):
             script = (ROOT / name).read_text().replace("/userdata/system", str(self.home))
             script = script.replace('"/run', f'"{self.root}/run').replace('"/dev', f'"{self.root}/dev')
             script = script.replace("/usr/lib64/dri", str(self.root / "dev/dri"))
+            script = script.replace("/sys/", str(self.root / "sys") + "/")
             script = script.replace("/var/lib/.Xauthority", str(self.root / "Xauthority"))
             script = script.replace("os.geteuid() != 0", "False").replace("EUID == 0", "1 == 1")
             script = script.replace(".is_socket()", ".is_file()").replace("[[ -S ", "[[ -f ")
@@ -277,17 +280,17 @@ esac''')
         apps.chmod(0o600)
         manager = self.src / "manager.py"
         latest = manager.read_text()
-        manager.write_text(re.sub(r'^VERSION = ".+"$', 'VERSION = "4.1.1"', latest, flags=re.M))
+        old = latest.replace("repair_batocera(legacy_only=True)", "pass")
+        manager.write_text(re.sub(r'^VERSION = ".+"$', 'VERSION = "4.1.1"', old, flags=re.M))
         self.snapshot()
         self.run_cmd(self.src / "install.sh")
         self.wait_launch(1)
+        self.assertEqual(apps.read_bytes(), original)
         manager.write_text(latest)
         self.snapshot()
         self.run_cmd(self.service, "update")
-        self.assertEqual(apps.read_bytes(), original)
-        before = self.log.read_text().count("Launching Sunshine")
-        self.assertIn("réparée", self.run_cmd(self.service, "repair-batocera"))
-        self.wait_launch(before + 1)
+        self.wait_launch(2)
+        self.assertIn("réparée", self.log.read_text())
         data["apps"][0] = {"name": "BATOCERA"}
         self.assertEqual(json.loads(apps.read_bytes()), data)
         self.assertEqual(apps.stat().st_mode & 0o777, 0o600)
