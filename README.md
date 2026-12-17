@@ -6,10 +6,10 @@ Diffuse EmulationStation et tes jeux vers Moonlight sur un autre PC. Depuis la v
 
 | Session | Écran diffusé | Encodage |
 | --- | --- | --- |
-| Xorg | Bureau X11 existant, sans changer sa résolution | Sunshine choisit un encodeur disponible |
+| Xorg | Bureau X11 existant, avec passage de 320 × 200 à 1920 × 1080 si toutes les sorties sont déconnectées | Sunshine choisit un encodeur disponible |
 | Wayland avec labwc | Écran virtuel `SUNSHINE` en 1920 × 1080 à 60 Hz, utilisable même sans HDMI | AMD VA-API |
 
-**Sous Xorg**, garde l’écran ou le vidéoprojecteur connecté pour le premier essai. Si le switch coupe la connexion HDMI, la continuité du flux dépend de ce que conserve Xorg. Le service ne crée pas d’écran virtuel X11. Avec plusieurs écrans, contrôle le bureau diffusé avant de jouer. Tu peux choisir un connecteur dans les paramètres vidéo de Sunshine.
+**Sous Xorg**, le service peut diffuser le bureau même si le commutateur HDMI déconnecte le vidéoprojecteur. Avec plusieurs écrans, contrôle le bureau diffusé avant de jouer. Tu peux choisir un connecteur dans les paramètres vidéo de Sunshine.
 
 Projet communautaire indépendant de [Batocera](https://batocera.org/) et de [Sunshine](https://github.com/SunshineStream/Sunshine). Le service d’origine a fonctionné sur une Radeon RX 9070 XT. Le nouvel installateur v4 a été testé en simulation. La validation sur machine réelle reste à faire.
 
@@ -93,6 +93,14 @@ La mise à jour seule conserve tes applications. La commande `repair-batocera` s
 
 La réparation redémarre Sunshine s’il était actif. Attends quelques secondes puis rouvre **BATOCERA** dans Moonlight. Les autres applications, les commandes différentes et les appairages restent en place. La commande refuse de modifier une liste externe ou une vignette ambiguë.
 
+### Image très floue sous Xorg sans écran connecté
+
+Depuis la v4.1.3, si Xorg démarre à son minimum de 320 × 200 avec toutes les sorties déconnectées, le service attend deux secondes et vérifie à nouveau l’affichage. Si la situation persiste et si la taille maximale le permet, il demande `xrandr --fb 1920x1080` et vérifie le résultat avant de lancer Sunshine. Un refus du pilote est consigné dans le journal et Sunshine démarre quand même.
+
+Ce réglage agrandit le bureau X11. Il ne crée ni sortie HDMI ni fréquence de rafraîchissement physique. Le service laisse les écrans connectés et les autres résolutions en place. Il ne surveille pas les changements de source en cours de jeu. Si le bureau retombe à 320 × 200 après une déconnexion, quitte le flux puis lance `batocera-services restart SUNSHINE`.
+
+Pour désactiver ce comportement au prochain démarrage, lance `touch /userdata/system/sunshine-test/x11-headless.off`. Supprime ce fichier pour le réactiver.
+
 ### Écran et fichiers
 
 Pour contrôler l’écran virtuel, sous Wayland uniquement, lance cette commande.
@@ -126,6 +134,8 @@ For **Batocera 43/44 x86_64**, wait for EmulationStation, then run the [one-line
 The installer fetches the latest stable Sunshine AppImage, checks its SHA-256, enables the service and starts it in the background. Xorg uses `xrandr` and captures the existing desktop, so HDMI disconnection can affect streaming. Wayland uses labwc and AMD VA-API with a virtual 1080p60 display. Missing `wtype` and `wlr-randr` tools are installed locally only for Wayland. Both profiles need FUSE and a filesystem supporting symlinks. Existing settings and pairings are preserved. Open `https://YOUR-BATOCERA-IP:47990` to create credentials and pair Moonlight.
 
 The AppImage may require `libwayland-client.so.0` even on Xorg. Starting with v4.1.1, the installer handles known missing libraries using SHA-256-verified Debian packages. Private copies stay inside each release. System libraries remain untouched.
+
+Starting with v4.1.3, the Xorg service checks twice for a 320×200 minimum desktop with all outputs disconnected. If supported, it requests a 1920×1080 desktop at startup using `xrandr --fb`. This does not enable a physical output or set a refresh rate. Connected screens and other desktop sizes are left alone. To opt out, create `/userdata/system/sunshine-test/x11-headless.off`.
 
 Starting with v4.1.2, `/userdata/system/services/SUNSHINE status` shows local HTTPS pairing links. The service combines the host’s private LAN addresses and local names with configured CSRF origins at startup. Restart the service after an address change. On an untrusted network, create `/userdata/system/sunshine-test/lan-origins.off` and restart the service to opt out.
 

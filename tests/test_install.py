@@ -182,6 +182,57 @@ echo "HDMI-1 connected primary 1920x1080+0+0"''')
         self.assertFalse(self.service.exists())
         self.assertFalse(self.current.exists())
 
+    def xorg_no_monitor(self):
+        self.xorg()
+        self.command("xrandr", r'''
+[[ $DISPLAY == :2 && $XAUTHORITY == "$FIXTURE/Xauthority" ]]
+echo "$*" >> "$FIXTURE/xrandr.log"
+case "$*" in
+    --query)
+        size="320 x 200"
+        if [[ -f $FIXTURE/full-hd ]]; then size="1920 x 1080"; fi
+        echo "Screen 0: minimum 320 x 200, current $size, maximum 16384 x 16384"
+        echo "HDMI-1 disconnected (normal left inverted right x axis y axis)"
+        echo "DP-1 disconnected (normal left inverted right x axis y axis)" ;;
+    "--fb 1920x1080")
+        [[ ! -f $FIXTURE/refuse-resize ]] || exit 1
+        touch "$FIXTURE/full-hd" ;;
+    *) exit 99 ;;
+esac''')
+        return self.root / "xrandr.log"
+
+    def test_xorg_headless_resizes_once_then_verifies(self):
+        calls = self.xorg_no_monitor()
+        self.run_cmd(self.src / "install.sh")
+        self.wait_launch(1)
+        actions = calls.read_text().splitlines()
+        self.assertEqual(actions.count("--fb 1920x1080"), 1)
+        resize = actions.index("--fb 1920x1080")
+        self.assertGreaterEqual(actions[:resize].count("--query"), 2)
+        self.assertIn("--query", actions[resize + 1:])
+        self.run_cmd(self.service, "restart")
+        self.wait_launch(2)
+        self.assertEqual(calls.read_text().splitlines().count("--fb 1920x1080"), 1)
+
+    def test_xorg_headless_resize_failure_still_starts(self):
+        calls = self.xorg_no_monitor()
+        (self.root / "refuse-resize").touch()
+        self.run_cmd(self.src / "install.sh")
+        self.wait_launch(1)
+        self.assertIn("--fb 1920x1080", calls.read_text().splitlines())
+        self.assertFalse((self.root / "full-hd").exists())
+        self.assertNotIn("PID inactif", self.run_cmd(self.service, "status"))
+
+    def test_xorg_headless_opt_out_and_check_leave_size_alone(self):
+        calls = self.xorg_no_monitor()
+        marker = self.base / "x11-headless.off"
+        marker.touch()
+        self.run_cmd(self.src / "install.sh")
+        self.wait_launch(1)
+        marker.unlink()
+        self.run_cmd(self.service, "check")
+        self.assertEqual(set(calls.read_text().splitlines()), {"--query"})
+
     def test_existing_xorg_custom_port_and_dhcp_change(self):
         self.xorg()
         config = self.base / "sunshine-x11.conf"

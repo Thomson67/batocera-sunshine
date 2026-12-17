@@ -4,6 +4,7 @@ sunshine-x11.conf
 apps.json
 app-backups/
 lan-origins.off
+x11-headless.off
 *.log
 *.pid
 *.AppImage

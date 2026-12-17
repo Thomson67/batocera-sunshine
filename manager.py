@@ -19,7 +19,7 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import assets
 
-VERSION = "4.1.2"
+VERSION = "4.1.3"
 FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh")
 HOME = Path("/userdata/system")
 BASE = HOME / "sunshine-test"
@@ -205,6 +205,11 @@ def x11_environment(env, pid):
     return session
 
 
+def xrandr(env, *args):
+    return sp.run(["xrandr", *args], env=dict(env, LC_ALL="C"), capture_output=True,
+                  timeout=5, text=True, errors="replace")
+
+
 def x11_session(env, wait=False):
     """Find the local ES session and check access without changing the X server."""
     deadline = time.monotonic() + (180 if wait else 0)
@@ -215,20 +220,56 @@ def x11_session(env, wait=False):
         if pid.isdecimal() and is_running("Xorg|X"):
             session = x11_environment(env, pid)
             try:
-                query = sp.run(["xrandr", "--query"], env=session, capture_output=True,
-                               timeout=5, text=True, errors="replace")
+                query = xrandr(session, "--query")
                 if query.returncode == 0:
                     print(f"Xorg accessible sur {session['DISPLAY']}. Capture X11.")
                     for line in query.stdout.splitlines():
                         if " connected " in line:
                             print(line)
-                    return session
+                    return session, query.stdout
                 reason = f"xrandr sur {session['DISPLAY']} : {query.stderr.strip()[:300]}"
             except sp.TimeoutExpired:
                 reason = "xrandr ne répond pas"
         if time.monotonic() >= deadline:
             raise RuntimeError(f"Session Xorg inaccessible. {reason}")
         time.sleep(2)
+
+
+def x11_needs_resize(report):
+    """Only recover Xorg's 320x200 minimum when every connector is inactive."""
+    lines = [line for line in report.splitlines() if line and not line[0].isspace()]
+    if len(lines) < 2:
+        return False
+    screen = re.fullmatch(r"Screen \d+: minimum 320 x 200, current 320 x 200, "
+                          r"maximum (\d+) x (\d+)", lines[0])
+    if not screen or int(screen[1]) < 1920 or int(screen[2]) < 1080:
+        return False
+    # A disconnected connector can still have an active mode and geometry.
+    return all(re.fullmatch(r"\S+ disconnected(?: primary)?(?: \([^)]*\))?\s*", line)
+               for line in lines[1:])
+
+
+def x11_headless(env, report):
+    """Best effort at service start, never as a blocking Sunshine prep command."""
+    if (BASE / "x11-headless.off").exists() or not x11_needs_resize(report):
+        return
+    try:
+        time.sleep(2)  # let ES and any late HDMI detection settle
+        fresh = xrandr(env, "--query")
+        if fresh.returncode or not x11_needs_resize(fresh.stdout):
+            return
+        print("Xorg sans écran à 320x200. Tentative xrandr --fb 1920x1080.")
+        resize = xrandr(env, "--fb", "1920x1080")
+        if resize.returncode:
+            print(f"Redimensionnement refusé ({resize.returncode}) : {resize.stderr.strip()[:300]}")
+            return
+        check = xrandr(env, "--query")
+        if check.returncode or not re.search(r"^Screen \d+: .*current 1920 x 1080,", check.stdout, re.M):
+            print("Xorg n'a pas confirmé la taille du bureau. Poursuite du démarrage.")
+        else:
+            print("Bureau Xorg vérifié en 1920x1080.")
+    except (OSError, sp.SubprocessError) as exc:
+        print(f"Redimensionnement Xorg indisponible ({exc}). Poursuite du démarrage.")
 
 
 def ensure_devices():
@@ -251,7 +292,7 @@ def preflight(boot):
         raise RuntimeError("xrandr est absent de cette image Xorg de Batocera.")
     env = environment(mode)
     if mode == "x11" and not boot:
-        env = x11_session(env)
+        env, _ = x11_session(env)
     ensure_devices()
     if not Path("/dev/uinput").exists():
         raise RuntimeError("Périphérique /dev/uinput manquant.")
@@ -700,7 +741,8 @@ def main():
         mode = backend(SRC)
         env = environment(mode)
         if mode == "x11":
-            env = x11_session(env, wait=True)
+            env, report = x11_session(env, wait=True)
+            x11_headless(env, report)
         else:
             env["PATH"] += os.pathsep + str(SRC / "bin")
         os.execvpe("bash", ["bash", SRC / "worker.sh", mode], library_env(SRC, env))
