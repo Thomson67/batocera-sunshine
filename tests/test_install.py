@@ -64,7 +64,7 @@ cp "$FIXTURE/$f" "$2"''')
             '</keyboard></labwc_config>')
         (self.src / "tools").mkdir()
         for name in ("manager.py", "install.sh", "assets.py", "worker.sh", "sunshine.conf.example", "SUNSHINE",
-                     "tools/headless_x11.py", "tools/drm_outputs.py", "tools/fallback_edid.py"):
+                     "tools/headless_x11.py", "tools/drm_outputs.py", "tools/fallback_edid.py", "tools/local_pads.py"):
             script = (ROOT / name).read_text().replace("/userdata/system", str(self.home))
             script = script.replace('"/run', f'"{self.root}/run').replace('"/dev', f'"{self.root}/dev')
             script = script.replace("/usr/lib64/dri", str(self.root / "dev/dri"))

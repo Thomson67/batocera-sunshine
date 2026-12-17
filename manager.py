@@ -23,9 +23,11 @@ import assets
 VERSION = "4.2.0"
 X11_TOOL = "tools/headless_x11.py"
 DISPLAY_TOOLS = (X11_TOOL, "tools/drm_outputs.py", "tools/fallback_edid.py")
-FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh", *DISPLAY_TOOLS)
+TOOLS = (*DISPLAY_TOOLS, "tools/local_pads.py")
+FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh", *TOOLS)
 HOME = Path("/userdata/system")
 BASE = HOME / "sunshine-test"
+LOCAL_PADS = BASE / "pads-local.on"
 HDMI_PROFILE = BASE / "hdmi-profile.json"
 HDMI_OFF = BASE / "hdmi-auto.off"
 DRM = Path("/sys/class/drm")
@@ -134,6 +136,44 @@ def web_origins(config, wait=False):
     return local, "csrf_allowed_origins=" + ",".join(dict.fromkeys(manual + local))
 
 
+def start_pads(pid):
+    if not pid or not LOCAL_PADS.is_file():
+        return
+    try:
+        with LOG.open("ab") as log:
+            sp.Popen([sys.executable, "-IBu", SRC / "manager.py", "_pads", str(pid), birth(pid)],
+                     stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT, cwd=BASE,
+                     start_new_session=pid != os.getpid())
+    except OSError as exc:
+        print(f"Priorité locale indisponible ({exc}).")
+
+
+def pads_command(action, *args):
+    sys.path.insert(0, str(SRC / "tools"))
+    import local_pads
+
+    if action == "_pads":
+        owner, started = args
+
+        def active():
+            try:
+                return LOCAL_PADS.is_file() and birth(int(owner)) == started
+            except (OSError, ValueError, IndexError):
+                return False
+
+        if active():
+            local_pads.watch(active, wait_seconds=3)
+        return
+    if action == "on":
+        LOCAL_PADS.touch()
+        start_pads(running())
+    elif action == "off":
+        LOCAL_PADS.unlink(missing_ok=True)
+    print("Priorité aux manettes locales ·", "on" if LOCAL_PADS.is_file() else "off")
+    if action == "status":
+        local_pads.status()
+
+
 def serve():
     """Resolve the current LAN only once the Xorg or Wayland screen is ready."""
     config = config_path(SRC)
@@ -153,6 +193,7 @@ def serve():
     except (OSError, UnicodeError) as exc:
         print(f"Adresses locales indisponibles ({exc}).")
     display = f"Xorg, DISPLAY={os.environ['DISPLAY']}" if config == X11_CONF else "Wayland"
+    start_pads(os.getpid())
     print(f"Launching Sunshine ({display})")
     os.execv(SRC / APP, argv)
 
@@ -660,30 +701,30 @@ def metadata(folder):
     return json.loads((folder / "version.json").read_bytes()) if folder else {}
 
 
-def include_display_tools():
+def include_tools():
     # Older installers extract a fixed set of six files. Read the new helper
     # from that same archive so updates never mix revisions or need a second fetch.
-    for name in DISPLAY_TOOLS:
-        include_display_tool(name)
+    for name in TOOLS:
+        include_tool(name)
 
 
-def include_display_tool(name):
+def include_tool(name):
     helper = SRC / name
     if not helper.is_file():
         try:
             with tarfile.open(SRC / "main.tar.gz", "r:gz") as archive:
                 member = archive.getmember("batocera-sunshine-main/" + name)
                 if not member.isfile() or not 0 < member.size <= 262144:
-                    raise ValueError("Module HDMI invalide.")
+                    raise ValueError(f"Module invalide ({name}).")
                 helper.parent.mkdir(exist_ok=True)
                 with archive.extractfile(member) as source, helper.open("xb") as target:
                     shutil.copyfileobj(source, target)
         except (tarfile.TarError, EOFError, KeyError) as exc:
-            raise RuntimeError("Module HDMI manquant dans la mise à jour.") from exc
+            raise RuntimeError(f"Module manquant dans la mise à jour ({name}).") from exc
     try:
         compile(helper.read_bytes(), str(helper), "exec")
     except SyntaxError as exc:
-        raise ValueError(f"Module HDMI invalide ({exc}).") from exc
+        raise ValueError(f"Module invalide ({name}, {exc}).") from exc
 
 
 def prepare(tmp, old, local, mode, env, check=False):
@@ -692,7 +733,7 @@ def prepare(tmp, old, local, mode, env, check=False):
     libraries = previous.pop("libraries", {})
     if previous and version(previous["integration"]) > version(VERSION):
         raise ValueError("Révision de l'intégration plus ancienne que celle installée.")
-    include_display_tools()
+    include_tools()
     if local:
         source = Path(local).resolve(strict=True)
         remote = {"tag": "local", "sha256": assets.sha(source)}
@@ -1075,6 +1116,11 @@ def main():
         boot()
     elif cmd == "_serve":
         serve()
+    elif cmd == "_pads" and len(args) == 2:
+        pads_command(cmd, *args)
+    elif cmd == "pads" and args in (["on"], ["off"], ["status"]):
+        with lock("service.lock"):
+            pads_command(*args)
     elif cmd == "_launch":
         ensure_devices()
         mode = backend(SRC)
@@ -1114,6 +1160,8 @@ def main():
         if backend(CURRENT) == "x11":
             xorg_60_status()
             hdmi_status()
+        if LOCAL_PADS.is_file():
+            pads_command("status")
         if pid and WEB.is_file():
             for url in WEB.read_text().splitlines():
                 print(f"Appairage Moonlight : {url}/pin")
@@ -1136,7 +1184,7 @@ def main():
             print("Service supprimé. Configuration, appairages et versions conservés.")
     else:
         sys.exit(f"Usage : {SERVICE} start|stop|restart|status|check|update|auto on|auto off|"
-                 "hdmi on|hdmi off|xorg-60 on|xorg-60 off|repair-batocera|rollback|uninstall")
+                 "pads on|off|status|hdmi on|hdmi off|xorg-60 on|xorg-60 off|repair-batocera|rollback|uninstall")
 
 
 if __name__ == "__main__":

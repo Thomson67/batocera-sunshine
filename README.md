@@ -11,6 +11,42 @@ Diffuse EmulationStation et tes jeux vers Moonlight sur un autre PC. Depuis la *
 
 Projet communautaire indépendant de [Batocera](https://batocera.org/) et de [Sunshine](https://github.com/SunshineStream/Sunshine). Les essais sur machine ont porté sur la sortie labwc d’une Radeon RX 9070 XT et le maintien HDMI avec le profil réel d’un écran sur Radeon 780M. L’automatisation de la v4.2.0, y compris le premier démarrage sans écran, a été vérifiée en simulation.
 
+## Essai de la priorité aux manettes locales
+
+Cette branche ajoute une option pour les profils Xorg et Wayland. Sunshine continue d'accepter les manettes de Moonlight. Quand Batocera détecte une manette locale USB ou Bluetooth, le service détache temporairement le pilote des manettes virtuelles Sunshine reconnues. Après le retrait de la dernière manette locale, il les rattache. La vidéo, le clavier et la souris de Moonlight restent disponibles. Les affectations enregistrées dans EmulationStation ne changent pas.
+
+### Essai de deux minutes sans installation
+
+Ouvre le menu d'EmulationStation dans Moonlight. Dans PuTTY, lance cette commande et laisse le terminal ouvert. L'essai se termine après 120 secondes ou avec **Ctrl+C**.
+
+```bash
+(f=$(mktemp) || exit 1; trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/Thomson67/batocera-sunshine/test/local-pads/tools/local_pads.py -o "$f" && python3 -IBu "$f" test)
+```
+
+1. Allume une manette sur Batocera. Après la mention « Manette Moonlight suspendue », vérifie que la manette locale commande ta Toolbox.
+2. Reviens dans ES et déconnecte toutes les manettes locales. Après la mention « Manette Moonlight rétablie », vérifie la navigation avec la manette du PC Windows.
+3. Si le récepteur USB reste déclaré comme une manette après son extinction, retire le récepteur pour terminer l'essai. Si la manette distante ne revient pas, ferme la session de jeu Moonlight et reconnecte-toi.
+
+Le test cible les manettes UHID portant à la fois le nom `Sunshine (libvirtualhid)` et le chemin `libvirtualhid/uhid/`, comme le profil Xbox Series. Les périphériques uinput et les profils sans ces deux marqueurs restent intacts. Le pilote de la manette locale reste chargé. Un jeu déjà ouvert peut conserver sa liste de joueurs jusqu'à son prochain lancement. Choisis tes manettes depuis le menu avant de lancer un jeu.
+
+### Installation de la branche test
+
+Quitte le jeu et la session Moonlight. L'installation peut redémarrer le service. Cette commande suspend ses mises à jour automatiques, car elles suivent `main` et pourraient remplacer le test. La priorité locale sera mémorisée dans `/userdata/system/sunshine-test/pads-local.on`.
+
+```bash
+(f=$(mktemp) || exit 1; trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/Thomson67/batocera-sunshine/test/local-pads/install.sh -o "$f" && bash "$f" --test-pads --no-auto && /userdata/system/services/SUNSHINE pads on)
+```
+
+Une fois la branche installée, utilise ces commandes à chaud.
+
+| Action | Commande SSH |
+| --- | --- |
+| Vérifier les manettes et la surveillance | `/userdata/system/services/SUNSHINE pads status` |
+| Activer la priorité locale | `/userdata/system/services/SUNSHINE pads on` |
+| Rétablir les manettes Moonlight | `/userdata/system/services/SUNSHINE pads off` |
+
+Pour revenir à la version stable, quitte la session, lance `/userdata/system/services/SUNSHINE pads off`, puis utilise la commande d'installation de `main` ci-dessous. Si les mises à jour automatiques étaient actives, rétablis-les avec `/userdata/system/services/SUNSHINE auto on`.
+
 ## Installation en une commande
 
 Sur **Batocera x86_64 43/44**, laisse démarrer la session graphique. L’écran peut rester éteint. Connecte-toi en SSH en root, puis colle cette ligne. Pour une mise à jour, quitte d’abord le jeu et la session Moonlight.
