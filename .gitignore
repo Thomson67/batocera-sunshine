@@ -5,3 +5,6 @@ sunshine.conf
 *.AppImage
 *.bak*
 service-backups/
+
+__pycache__/
+*.py[cod]

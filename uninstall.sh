@@ -1,11 +1,14 @@
 #!/bin/bash
-# Remove only this service; keep pairing state, AppImage and user config.
+# Keep pairing state, configuration, backups and AppImages.
 set -euo pipefail
-[ "$(id -u)" -eq 0 ] || { echo 'Run as root.' >&2; exit 1; }
-if [ -f /userdata/system/services/SUNSHINE ]; then
-  batocera-services stop SUNSHINE || true
-  batocera-services disable SUNSHINE || true
-  rm -f /userdata/system/services/SUNSHINE
+(( EUID == 0 )) || { echo "Lancer en root sur Batocera." >&2; exit 1; }
+service=/userdata/system/services/SUNSHINE
+if [[ -f $service ]]; then
+  if grep -Fq '/sunshine-test/current/manager.py' "$service"; then
+    exec bash "$service" uninstall
+  fi
+  batocera-services stop SUNSHINE
+  batocera-services disable SUNSHINE
+  rm -f "$service"
 fi
-echo 'Service removed. Sunshine AppImage, credentials, configuration and labwc settings are preserved.'
-echo 'Existing virtual output stays active until labwc restart or manual removal (Ctrl+Alt+F12).'
+echo "Service supprimé. Configuration, appairages et AppImage conservés."

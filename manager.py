@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Batocera Sunshine. Versioned code and binaries, shared config and credentials."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+SRC = Path(__file__).resolve().parent
+sys.path.insert(0, str(SRC))
+import assets
+
+VERSION = "4.0.0"
+FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh")
+HOME = Path("/userdata/system")
+BASE = HOME / "sunshine-test"
+SERVICE = HOME / "services/SUNSHINE"
+CURRENT, PREVIOUS = BASE / "current", BASE / "previous"
+RELEASES = BASE / "releases"
+CONF = BASE / "sunshine.conf"
+LOG = BASE / "sunshine-service.log"
+PID = Path("/run/batocera-sunshine.pid")
+OFF, LAST = BASE / "auto.off", BASE / "last-check"
+APP = "sunshine.AppImage"
+
+
+def environment():
+    driver = next((p for p in ("/usr/lib64/dri", "/usr/lib/dri", "/usr/lib/va")
+                   if (Path(p) / "radeonsi_drv_video.so").is_file()), None)
+    if not driver:
+        raise RuntimeError("Pilote AMD VA-API radeonsi absent de Batocera.")
+    return dict(os.environ, HOME=str(HOME), XDG_CONFIG_HOME=str(HOME / ".config"),
+                XDG_RUNTIME_DIR="/run", WAYLAND_DISPLAY="wayland-0",
+                LIBVA_DRIVER_NAME="radeonsi", LIBVA_DRIVERS_PATH=driver)
+
+
+def ensure_devices():
+    # Batocera owns the kernel modules. Load them only when their nodes are missing.
+    for module in ("uinput", "uhid", "fuse"):
+        if not (Path("/dev") / module).exists() and shutil.which("modprobe"):
+            sp.run(["modprobe", module], timeout=10)
+
+
+def preflight(boot):
+    if os.uname().machine != "x86_64":
+        raise RuntimeError("Batocera x86_64 requis.")
+    required = ("bash", "awk", "sleep", "dirname", "curl", "python3", "pgrep",
+                "labwc", "batocera-services")
+    missing = [cmd for cmd in required if not shutil.which(cmd)]
+    if missing:
+        raise RuntimeError("Composants système absents : " + ", ".join(missing))
+    if not boot and not (Path("/run/wayland-0").is_socket()
+                         and (HOME / ".config/labwc/rc.xml").is_file()
+                         and sp.run(["pgrep", "-x", "labwc"], stdout=sp.DEVNULL).returncode == 0):
+        raise RuntimeError("Démarre EmulationStation sous Wayland/labwc avant l'installation.")
+    ensure_devices()
+    if not Path("/dev/uinput").exists():
+        raise RuntimeError("Périphérique /dev/uinput manquant.")
+    if not Path("/dev/uhid").exists():
+        print("Attention, /dev/uhid absent. La manette virtuelle peut être indisponible.")
+    env = environment()
+    devices = sorted(Path("/dev/dri").glob("renderD*"))
+    if not devices:
+        raise RuntimeError("Aucun périphérique de rendu DRM.")
+    if shutil.which("vainfo"):
+        for device in devices:
+            result = sp.run(["vainfo", "--display", "drm", "--device", device], env=env,
+                            capture_output=True, timeout=12)
+            if result.returncode == 0 and re.search(rb"VAProfileH264[^\n]*VAEntrypointEncSlice",
+                                                    result.stdout + result.stderr):
+                break
+        else:
+            raise RuntimeError("vainfo ne détecte aucun encodeur H.264 AMD VA-API.")
+    return env
+
+
+def validate_app(app, tmp, env):
+    with app.open("rb") as f:
+        header = f.read(20)
+    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+        raise ValueError("AppImage ELF x86_64 invalide.")
+    app.chmod(0o755)
+    test = tmp / "probe"
+    test.mkdir()
+    probe = dict(env, HOME=str(test), XDG_CONFIG_HOME=str(test / ".config"))
+    result = sp.run([app, "--version"], env=probe, cwd=test, stdin=sp.DEVNULL,
+                    stdout=sp.PIPE, stderr=sp.STDOUT, timeout=25)
+    if result.returncode:
+        raise RuntimeError("Sunshine --version a échoué. Vérifie FUSE et les bibliothèques.\n"
+                           + result.stdout[-800:].decode(errors="replace"))
+
+
+def version(value):
+    return tuple(map(int, value.lstrip("v").split(".")))
+
+
+def metadata(folder):
+    return json.loads((folder / "version.json").read_bytes()) if folder else {}
+
+
+def prepare(tmp, old, local, env, check=False):
+    """Build a complete candidate on the same filesystem without touching the service."""
+    previous = metadata(old)
+    if previous and version(previous["integration"]) > version(VERSION):
+        raise ValueError("Révision de l'intégration plus ancienne que celle installée.")
+    if local:
+        source = Path(local).resolve(strict=True)
+        remote = {"tag": "local", "sha256": assets.sha(source)}
+    else:
+        source = (old or BASE) / APP
+        remote = assets.latest(tmp)
+        tag = previous.get("tag", "local")
+        if tag != "local" and version(remote["tag"]) < version(tag):
+            raise ValueError("Version de Sunshine plus ancienne que celle installée.")
+    info = {"integration": VERSION, "tag": remote["tag"], "sha256": remote["sha256"]}
+    print(f"Version proposée : service {VERSION}, Sunshine {info['tag']}.")
+    reusable = source.is_file() and assets.sha(source) == info["sha256"]
+    unchanged = (old and reusable and info == previous and os.access(old / APP, os.X_OK)
+                 and all((old / f).is_file() and (old / f).read_bytes() == (SRC / f).read_bytes()
+                         for f in FILES))
+    if check:
+        print("Déjà à jour." if unchanged else "Mise à jour disponible.")
+        return
+    new = tmp / "candidate"
+    new.mkdir()
+    assets.tools(new, old)
+    if unchanged and all(shutil.which(f) or (
+            (old / "bin" / f).is_file() and os.access(old / "bin" / f, os.X_OK)
+            and assets.sha(old / "bin" / f) == assets.sha(new / "bin" / f))
+            for f in ("wtype", "wlr-randr")):
+        print("Déjà à jour.")
+        return
+    for name in FILES:
+        shutil.copyfile(SRC / name, new / name)
+        if name.endswith(".sh") or name == "SUNSHINE":
+            sp.run(["bash", "-n", new / name], check=True)
+    target = new / APP
+    if reusable:
+        shutil.copyfile(source, target)
+        if assets.sha(target) != info["sha256"]:
+            raise ValueError("L'AppImage locale a changé pendant la copie.")
+    else:
+        if local:
+            raise ValueError("AppImage locale modifiée ou absente.")
+        print("Téléchargement de l'AppImage officielle et vérification SHA-256…")
+        assets.fetch(remote["url"], target, sha256=info["sha256"], size=remote["size"])
+    validate_app(target, tmp, env)
+    (new / "version.json").write_text(json.dumps(info) + "\n")
+    return new
+
+
+@contextlib.contextmanager
+def lock(name):
+    with (BASE / name).open("a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Une autre opération est en cours, réessaie dans un instant.")
+        yield
+
+
+def proc_fields(path):
+    # Exclude the parenthesized comm, which may contain spaces and parentheses.
+    return path.read_bytes().rsplit(b")", 1)[1].split()
+
+
+def birth(pid):
+    stat = proc_fields(Path(f"/proc/{pid}/stat"))
+    if stat[0] == b"Z":
+        raise ProcessLookupError("Processus déjà arrêté.")
+    return stat[19].decode()
+
+
+def running():
+    try:
+        pid, started = PID.read_text().split()
+        pid = int(pid)
+        if pid > 1 and os.getpgid(pid) == pid and birth(pid) == started:
+            return pid
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def start():
+    if running():
+        print("Service déjà lancé.")
+        return
+    if not CONF.is_file() or not (CURRENT / APP).is_file():
+        raise RuntimeError("Installation incomplète. Relance install.sh.")
+    with LOG.open("ab") as log:
+        proc = sp.Popen([sys.executable, "-IBu", CURRENT / "manager.py", "_boot"],
+                        stdout=log, stderr=sp.STDOUT, stdin=sp.DEVNULL,
+                        start_new_session=True, cwd=BASE)
+    PID.write_text(f"{proc.pid} {birth(proc.pid)}\n")
+    print(f"Démarrage en cours (PID {proc.pid}). Journal : {LOG}")
+
+
+def stop():
+    pid = running()
+    if pid:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        # AppRun can exit before the actual Sunshine child has closed its ports.
+        for _ in range(100):
+            if not group_alive(pid):
+                break
+            time.sleep(.1)
+        else:
+            raise RuntimeError("Sunshine ne s'est pas arrêté. Consulte le journal.")
+    PID.unlink(missing_ok=True)
+
+
+def group_alive(pid):
+    group = str(pid).encode()
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = proc_fields(path)
+            if fields[2] == group and fields[0] != b"Z":
+                return True
+        except (OSError, IndexError):
+            continue
+    return False
+
+
+def boot():
+    print(time.strftime("[%Y-%m-%d %H:%M:%S] Démarrage SUNSHINE"))
+    elapsed = time.time() - LAST.stat().st_mtime if LAST.exists() else None
+    if not OFF.exists() and (elapsed is None or elapsed < 0 or elapsed >= 86400):
+        print("Recherche automatique de mises à jour…")
+        LAST.touch()
+        try:
+            sp.run(["bash", SRC / "install.sh", "--auto-update"], check=True)
+        except (OSError, sp.SubprocessError) as exc:
+            print(f"Contrôle impossible ({exc}). Démarrage de la version locale.")
+    # Reload both the manager and worker on the selected generation.
+    os.execv(sys.executable, [sys.executable, "-IBu", CURRENT / "manager.py", "_launch"])
+
+
+def select(link, target):
+    if not target:
+        link.unlink(missing_ok=True)
+        return
+    staged = BASE / ("." + link.name + ".new")
+    staged.unlink(missing_ok=True)
+    staged.symlink_to(target)
+    os.replace(staged, link)
+
+
+def auto(enabled):
+    if enabled:
+        OFF.unlink(missing_ok=True)
+    else:
+        OFF.touch()
+    print("Mises à jour automatiques " + ("activées." if enabled else "désactivées."))
+
+
+def install_service(tmp, managed):
+    # Only the single valid service name ever enters services/.
+    SERVICE.parent.mkdir(exist_ok=True)
+    if SERVICE.exists() and SERVICE.read_bytes() == (SRC / "SUNSHINE").read_bytes():
+        SERVICE.chmod(0o755)
+        return None
+    launcher = tmp / "launcher"
+    shutil.copyfile(SRC / "SUNSHINE", launcher)
+    launcher.chmod(0o755)
+    backup = None
+    if SERVICE.exists():
+        backups = BASE / "service-backups"
+        backups.mkdir(exist_ok=True)
+        backup = backups / f"SUNSHINE.{time.time_ns()}"
+        shutil.copy2(SERVICE, backup)
+        print(f"Service sauvegardé dans {backup}")
+    if backup and not managed:
+        # A v3 PID file in /userdata can refer to an unrelated process after reboot.
+        legacy = BASE / "sunshine-service.pid"
+        if legacy.is_file():
+            value = legacy.read_text().strip()
+            cmd = Path(f"/proc/{value}/cmdline") if value.isdecimal() else None
+            if not cmd or not cmd.exists() or not any(
+                    x in cmd.read_bytes().split(b"\0") for x in (bytes(SERVICE), bytes(CONF))):
+                legacy.unlink()
+        sp.run(["batocera-services", "stop", "SUNSHINE"], check=True)
+    try:
+        os.replace(launcher, SERVICE)
+    except OSError:
+        if backup and not managed:
+            sp.run(["batocera-services", "start", "SUNSHINE"])
+        raise
+    return backup
+
+
+def activate(tmp, candidate, old, action, no_auto):
+    installing = action == "install"
+    background = action == "_auto-update"
+    was_running = bool(running()) and not background
+    prior = PREVIOUS.resolve() if PREVIOUS.is_dir() else None
+    release = old
+    if candidate:
+        release = RELEASES / f"build-{time.time_ns()}"
+        candidate.rename(release)
+    if installing and not CONF.exists():
+        shutil.copyfile(release / "sunshine.conf.example", tmp / "config")
+        os.replace(tmp / "config", CONF)
+    if candidate and was_running:
+        stop()
+    backup = None
+    had_service = SERVICE.exists()
+    try:
+        if candidate:
+            select(PREVIOUS, old)
+            select(CURRENT, release)
+        if installing:
+            backup = install_service(tmp, managed=old is not None)
+            sp.run(["batocera-services", "enable", "SUNSHINE"], check=True)
+        if no_auto:
+            auto(False)
+        LAST.touch()
+        if installing or (candidate and was_running):
+            start()
+    except Exception:
+        select(CURRENT, old)
+        select(PREVIOUS, prior)
+        if backup:
+            shutil.copy2(backup, SERVICE)
+            if not old:
+                sp.run(["batocera-services", "start", "SUNSHINE"])
+            elif was_running:
+                start()
+        elif not had_service:
+            SERVICE.unlink(missing_ok=True)
+        elif was_running and old:
+            start()
+        raise
+    if candidate:
+        print("Nouvelle version installée.")
+        if (prior and prior.parent == RELEASES and prior not in (old, release)
+                and re.fullmatch(r"build-[0-9]+", prior.name) and (prior / "version.json").is_file()):
+            shutil.rmtree(prior, ignore_errors=True)
+
+
+def deploy(action, local=None, no_auto=False):
+    background = action == "_auto-update"
+    if background and OFF.exists():
+        return
+    env = preflight(background)
+    BASE.mkdir(exist_ok=True)
+    RELEASES.mkdir(exist_ok=True)
+    with lock("update.lock"), tempfile.TemporaryDirectory(dir=BASE, prefix=".stage-") as work:
+        try:
+            (Path(work) / "link-test").symlink_to(RELEASES)
+        except OSError as exc:
+            raise RuntimeError("/userdata doit accepter les liens symboliques (ex. ext4).") from exc
+        old = CURRENT.resolve() if CURRENT.is_dir() else None
+        if not old and action != "install":
+            raise RuntimeError("Installe d'abord le service.")
+        candidate = prepare(Path(work), old, local, env, check=action == "_check")
+        if action == "_check":
+            return
+        with lock("service.lock"):
+            if not background or not OFF.exists():
+                activate(Path(work), candidate, old, action, no_auto)
+
+
+def rollback():
+    if not PREVIOUS.is_dir():
+        raise RuntimeError("Aucune version précédente gérée.")
+    old, target = CURRENT.resolve(), PREVIOUS.resolve()
+    active = running()
+    if active:
+        stop()
+    select(CURRENT, target)
+    select(PREVIOUS, old)
+    auto(False)
+    if active:
+        start()
+    print("Version précédente rétablie.")
+
+
+def main():
+    if os.geteuid() != 0:
+        raise RuntimeError("Lancer en root sur Batocera.")
+    cmd, *args = sys.argv[1:] or ["help"]
+    if cmd == "install":
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--no-auto", action="store_true")
+        parser.add_argument("appimage", nargs="?")
+        opts = parser.parse_args(args)
+        deploy(cmd, opts.appimage, opts.no_auto)
+        print(f"Interface après démarrage : https://<IP-BATOCERA>:47990\nÉtat : {SERVICE} status")
+    elif cmd in ("update", "check"):
+        os.execlp("bash", "bash", SRC / "install.sh", "--" + cmd)
+    elif cmd in ("_auto-update", "_update", "_check"):
+        deploy(cmd)
+    elif cmd == "_boot":
+        boot()
+    elif cmd == "_launch":
+        ensure_devices()
+        env = environment()
+        env["PATH"] += os.pathsep + str(SRC / "bin")
+        os.execvpe("bash", ["bash", SRC / "worker.sh"], env)
+    elif cmd in ("start", "stop", "restart"):
+        with lock("service.lock"):
+            if cmd != "start":
+                stop()
+            if cmd != "stop":
+                start()
+    elif cmd == "auto" and args in (["on"], ["off"]):
+        with lock("service.lock"):
+            auto(args == ["on"])
+    elif cmd == "status":
+        info = metadata(CURRENT)
+        print(f"Service {info['integration']} | Sunshine {info['tag']} | "
+              f"Auto {'off' if OFF.exists() else 'on'} | PID {running() or 'inactif'}")
+        print(f"Journal : {LOG}")
+    elif cmd == "rollback":
+        with lock("update.lock"), lock("service.lock"):
+            rollback()
+    elif cmd == "uninstall":
+        with lock("update.lock"), lock("service.lock"):
+            stop()
+            sp.run(["batocera-services", "disable", "SUNSHINE"], check=True)
+            SERVICE.unlink(missing_ok=True)
+            print("Service supprimé. Configuration, appairages et versions conservés.")
+    else:
+        sys.exit(f"Usage : {SERVICE} start|stop|restart|status|check|update|auto on|auto off|rollback|uninstall")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError, KeyError) as error:
+        sys.exit(f"Erreur : {error}")
