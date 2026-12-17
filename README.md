@@ -2,7 +2,25 @@
 
 [English quick start](#english-quick-start)
 
-### Essai temporaire pour les lancements de jeux sous Xorg sans écran
+## Essai HDMI temporaire pour AMD sous Xorg
+
+Si un jeu fonctionne avec l’écran branché et se ferme sans écran malgré un bureau en 1080p, cette branche propose un test pour Batocera 43 avec une seule sortie HDMI et le pilote `amdgpu`. Il reprend les informations d’affichage de ton propre écran (EDID). Le programme ne les envoie à aucun serveur.
+
+1. Reviens au menu ES, sans jeu en cours. Sur Windows, ouvre PuTTY et exécute la commande ci-dessous en root si tu fais confiance à cette branche.
+2. À l’invite, sélectionne Batocera sur le commutateur HDMI pendant 15 secondes, puis reviens sur Windows. Aucune saisie n’est nécessaire pendant ce temps.
+3. Attends que PuTTY indique `Test HDMI actif`. Si le flux s’est coupé, reconnecte Moonlight. Relance le même jeu avec les mêmes réglages et vérifie aussi le retour dans ES.
+
+```bash
+f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Thomson67/batocera-sunshine/test/xorg-games/tools/hdmi_test.py -o "$f" && python3 -I "$f" test && rm -f "$f"
+```
+
+Pour réutiliser une capture faite sur ce démarrage dans un répertoire privé `/run/bato-hdmi.XXXXXX` contenant `port` et `edid.bin`, ajoute le chemin du répertoire juste après `test`. Tu peux alors rester sur Windows.
+
+Le programme vérifie les blocs de l’EDID et le connecteur. Si toutes les sorties sont déconnectées, il utilise temporairement `debugfs` pour fournir l’EDID au pilote, force le connecteur HDMI actif et demande le mode 1920 × 1080 à 60 Hz. Toute la session Xorg est concernée. L’image peut sauter et ES peut se relancer. Le test tente d’annuler les changements si la vérification échoue. Il laisse les réglages de démarrage et le service Sunshine intacts.
+
+**Pour arrêter le test**, depuis ES, exécute `python3 -I /run/sunshine-hdmi/hdmi_test.py off`. Cela retire la surcharge et rétablit la détection automatique. Si le pilote attend un nouveau branchement, sélectionne à nouveau l’écran ou redémarre Batocera. Un redémarrage supprime tous les changements de cet essai. Les deux tests de cette branche sont indépendants.
+
+## Essai temporaire pour les lancements de jeux sous Xorg sans écran
 
 Sur cette branche de test, `tools/xorg_games.py` s’utilise indépendamment de l’installateur. Il cible Batocera 43 Xorg sur `:0` quand toutes les sorties sont déconnectées et que `batocera-resolution currentResolution` renvoie une ligne vide. Dans cette situation, `configgen` peut s’arrêter avant le démarrage du jeu avec `ValueError: invalid literal for int() with base 10: ''`.
 
