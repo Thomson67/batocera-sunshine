@@ -2,13 +2,37 @@
 
 [English quick start](#english-quick-start)
 
+## Conserver le HDMI au redémarrage sous Xorg
+
+**Version de test 4.1.5, activation volontaire.** Sur Batocera 43.1 avec le pilote AMD, une seule sortie HDMI et Xorg sur `:0`, cette option enregistre l’EDID de l’écran pour que Windows et les jeux puissent retrouver un affichage en 1920 × 1080 à 60 Hz après une coupure du commutateur. Le test temporaire a permis de relancer un jeu sous Wine. Le redémarrage automatique a été testé en simulation.
+
+Depuis le menu ES, ferme la session Moonlight. Si l’essai HDMI fonctionne actuellement, **garde-le actif et lance cette ligne avant de redémarrer**. La mise à jour du service peut interrompre le flux.
+
+```bash
+f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Thomson67/batocera-sunshine/test/xorg-games/install.sh -o "$f" && bash "$f" --test-xorg --xorg-hdmi && rm -f "$f"
+```
+
+L’installateur reprend le test actif, ou utilise la copie privée `hdmi-source/` si tu en as conservé une. À défaut, il t’invite à sélectionner Batocera pendant 15 secondes puis à revenir sur Windows. Il enregistre le profil dans `/userdata/system/sunshine-test/hdmi-profile.json`. L’EDID reste sur le PC. Aucun réglage de `/boot` ou de Wayland ne change.
+
+Redémarre avec le commutateur sur Windows et laisse ES se charger. La commande `/userdata/system/services/SUNSHINE status` doit indiquer `EDID appliqué`. Relance le jeu et contrôle le retour dans ES. Si l’écran est déjà connecté au démarrage, le service conserve son mode physique et attend sa déconnexion. Il évite de changer la sortie en cours de jeu. Après activation, le mode 1080p60 peut rester en place quand tu reviens au HDMI physique.
+
+| Action | Commande depuis le menu ES |
+| --- | --- |
+| Enregistrer ou réutiliser le profil | `/userdata/system/services/SUNSHINE hdmi on` |
+| Retirer le profil et rétablir la détection HDMI | `/userdata/system/services/SUNSHINE hdmi off` |
+| Consulter les dernières opérations | `tail -40 /userdata/system/sunshine-test/sunshine-service.log` |
+
+Une désactivation laisse la copie manuelle éventuelle dans `hdmi-source/`. Si le pilote attend un branchement après la désactivation, rebascule sur l’écran ou redémarre Batocera. En cas d’échec de la restauration au démarrage, Sunshine poursuit son lancement. Cette option ne nécessite ni `xorg-60` ni le test de remplacement de `batocera-resolution`.
+
+Le paramètre `--test-xorg` sélectionne cette branche pour cette installation uniquement. Les vérifications automatiques continuent de consulter `main`. Le service refuse de rétrograder vers une version stable antérieure. Pour revenir à la version précédente, lance `/userdata/system/services/SUNSHINE rollback`. Le retour arrière suspend les mises à jour automatiques.
+
 ## Essai HDMI temporaire pour AMD sous Xorg
 
 Si un jeu fonctionne avec l’écran branché et se ferme sans écran malgré un bureau en 1080p, cette branche propose un test pour Batocera 43 avec une seule sortie HDMI et le pilote `amdgpu`. Il reprend les informations d’affichage de ton propre écran (EDID). Le programme ne les envoie à aucun serveur.
 
 1. Reviens au menu ES, sans jeu en cours. Sur Windows, ouvre PuTTY et exécute la commande ci-dessous en root si tu fais confiance à cette branche.
 2. À l’invite, sélectionne Batocera sur le commutateur HDMI pendant 15 secondes, puis reviens sur Windows. Aucune saisie n’est nécessaire pendant ce temps.
-3. Attends que PuTTY indique `Test HDMI actif`. Si le flux s’est coupé, reconnecte Moonlight. Relance le même jeu avec les mêmes réglages et vérifie aussi le retour dans ES.
+3. Attends que PuTTY indique `Sortie HDMI active en 1080p60`. Si le flux s’est coupé, reconnecte Moonlight. Relance le même jeu avec les mêmes réglages et vérifie aussi le retour dans ES.
 
 ```bash
 f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Thomson67/batocera-sunshine/test/xorg-games/tools/hdmi_test.py -o "$f" && python3 -I "$f" test && rm -f "$f"
@@ -187,6 +211,8 @@ Sous Wayland, Batocera peut régénérer `rc.xml` au démarrage. Le service atte
 Le mode virtuel ne maintient pas la connexion HDMI physique du projecteur. La fluidité dépend aussi du réseau et de l’affichage du client. L’ordre des manettes reste celui d’EmulationStation.
 
 ## English quick start
+
+For the optional AMD Xorg HDMI profile on this test branch, use the [installation command above](#conserver-le-hdmi-au-redémarrage-sous-xorg) from the ES menu before rebooting. It reuses the active test or waits for you to switch to Batocera for 15 seconds and back. The service stores the display EDID locally, checks the GPU and port, and requests 1080p60 when the HDMI display is absent. Run `/userdata/system/services/SUNSHINE hdmi off` to remove the profile and restore automatic detection. Wayland is unaffected.
 
 For **Batocera 43/44 x86_64**, wait for EmulationStation, then run the [one-line installer](#installation-en-une-commande) as root over SSH. The original AMD setup worked on a Radeon RX 9070 XT. The new installer has been tested with simulated devices and downloads.
 

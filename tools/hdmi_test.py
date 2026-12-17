@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reversible, single-output AMD HDMI test for Batocera 43 Xorg."""
+"""Reversible, single-output AMD HDMI override for Batocera Xorg."""
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess as sp
 import sys
+import tempfile
 import time
 
 
@@ -19,6 +21,9 @@ HELPER = WORK / "hdmi_test.py"
 DRM = Path("/sys/class/drm")
 PORT = re.compile(r"(/sys/class/drm/(card\d+)-(HDMI-A-\d+))")
 FIRMWARE = Path("/sys/module/drm/parameters/edid_firmware")
+PROFILE = Path("/userdata/system/sunshine-test/hdmi-profile.json")
+SOURCE = PROFILE.parent / "hdmi-source"
+FORMAT = "batocera-sunshine-hdmi-v1"
 
 
 def valid_edid(data):
@@ -145,6 +150,16 @@ def write(path, data):
         os.close(fd)
 
 
+@contextmanager
+def finish_writes():
+    """Deliver a pending stop only after the pair of dependent writes."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 def capture():
     print("Bascule sur Batocera pendant 15 secondes puis reviens sur Windows.", flush=True)
     for _ in range(90):
@@ -173,6 +188,109 @@ def read_capture(folder):
     return (path / "port").read_text().strip(), (path / "edid.bin").read_bytes()
 
 
+def private(path, directory=False):
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise RuntimeError(f"Chemin HDMI non privé ou lien inattendu. {path}")
+    return path
+
+
+def identity(port):
+    match = PORT.fullmatch(port)
+    if not match or list(DRM.glob("card*-HDMI-A-*")) != [Path(port)]:
+        raise RuntimeError("Connecteur HDMI absent ou ambigu.")
+    gpu = (DRM / match[2] / "device").resolve(strict=True)
+    if ((gpu / "driver").resolve(strict=True).name != "amdgpu"
+            or not re.fullmatch(r"[a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7]", gpu.name)):
+        raise RuntimeError("Carte AMD PCI non reconnue.")
+    return gpu.name, match[3]
+
+
+def profile():
+    info = json.loads(private(PROFILE).read_text())
+    if not isinstance(info, dict) or info.get("format") != FORMAT:
+        raise RuntimeError("Profil HDMI étranger. Fichier préservé.")
+    try:
+        data = bytes.fromhex(info["edid"])
+        if (valid_edid(data) and hashlib.sha256(data).hexdigest() == info["digest"]
+                and re.fullmatch(r"HDMI-A-\d+", info["connector"])
+                and isinstance(info["bdf"], str)):
+            return info, data
+    except (KeyError, TypeError, ValueError):
+        pass
+    raise RuntimeError("Profil HDMI incomplet ou modifié.")
+
+
+def save():
+    if PROFILE.exists() or PROFILE.is_symlink():
+        profile()  # Never replace an unrelated file.
+    if STATE.exists():
+        info = json.loads(private(STATE).read_text())
+        port = info["port"]
+        with debugfs() as root:
+            status, override, force = nodes(root, port)
+            data = override.read_bytes()
+            if (force.read_text().strip() != "on" or status.read_text().strip() != "connected"
+                    or hashlib.sha256(data).hexdigest() != info["digest"]):
+                raise RuntimeError("Le forçage HDMI actif ne correspond plus au test.")
+    elif SOURCE.is_symlink() or (SOURCE / "port").exists() or (SOURCE / "edid.bin").exists():
+        private(SOURCE, directory=True)
+        port = private(SOURCE / "port").read_text().strip()
+        data = private(SOURCE / "edid.bin").read_bytes()
+    else:
+        print("Aucun EDID local. Attente du branchement HDMI, 90 secondes maximum.", flush=True)
+        port, data = capture()
+    bdf, connector = identity(port)
+    if not valid_edid(data):
+        raise RuntimeError("EDID non valide. Aucun profil enregistré.")
+    saved = dict(format=FORMAT, bdf=bdf, connector=connector, edid=data.hex(),
+                 digest=hashlib.sha256(data).hexdigest())
+    with tempfile.TemporaryDirectory(dir=PROFILE.parent, prefix=".hdmi-") as work:
+        staged = Path(work) / PROFILE.name
+        with staged.open("x") as output:
+            os.fchmod(output.fileno(), 0o600)
+            json.dump(saved, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(private(staged), PROFILE)
+    print(f"Profil HDMI enregistré pour {connector} sur {bdf}.")
+
+
+def restore():
+    if STATE.exists() or not PROFILE.exists():
+        return
+    saved, data = profile()
+    ports = list(DRM.glob("card*-HDMI-A-*"))
+    if len(ports) != 1 or identity(str(ports[0])) != (saved["bdf"], saved["connector"]):
+        raise RuntimeError("Carte ou connecteur différent du profil HDMI. Affichage préservé.")
+    port = ports[0]
+    if ((port / "status").read_text().strip() != "disconnected" or (port / "edid").read_bytes()
+            or re.search(r"^\S+ (connected|unknown)\b", query(), re.M)):
+        print("Écran détecté. Affichage préservé.")
+        return
+    # apply rechecks the display and any external overrides before touching DRM.
+    with debugfs() as root:
+        apply(root, str(port), data)
+
+
+def disable():
+    if not PROFILE.exists():
+        print("Aucun profil HDMI enregistré.")
+        return
+    saved, _ = profile()
+    if STATE.exists():
+        info = json.loads(private(STATE).read_text())
+        if (info["digest"] == saved["digest"]
+                and identity(info["port"]) == (saved["bdf"], saved["connector"])):
+            with debugfs() as root:
+                undo(root)
+        else:
+            print("Test HDMI distinct conservé.")
+    PROFILE.unlink()
+    print("Profil HDMI désactivé.")
+
+
 def undo(root):
     info = json.loads(STATE.read_text())
     status, override, force = nodes(root, info["port"])
@@ -182,12 +300,13 @@ def undo(root):
         raise RuntimeError("Une autre surcharge EDID est présente. Annulation manuelle requise.")
     if forced not in ("unspecified", "on") or (not current and forced == "on"):
         raise RuntimeError("Forçage modifié entre-temps. Redémarre Batocera.")
-    if current:
-        write(override, b"reset")
-        write(status, b"detect")
-    if override.read_bytes() or force.read_text().strip() != "unspecified":
-        raise RuntimeError("Impossible de confirmer la remise à zéro. Redémarre Batocera.")
-    STATE.unlink()
+    with finish_writes():
+        if current:
+            write(override, b"reset")
+            write(status, b"detect")
+        if override.read_bytes() or force.read_text().strip() != "unspecified":
+            raise RuntimeError("Impossible de confirmer la remise à zéro. Redémarre Batocera.")
+        STATE.unlink()
     print("Surcharge retirée, détection HDMI automatique rétablie.")
     report = query()
     name = info["name"]
@@ -210,13 +329,16 @@ def apply(root, port, data):
         raise RuntimeError("Un forçage ou un EDID personnalisé existe déjà. Aucun changement.")
     name, retained = check_output(status, port)
     print(f"EDID validé ({len(data)} octets). Essai de {name} en 1080p60.", flush=True)
-    with STATE.open("x") as f:
-        json.dump(dict(port=port, name=name, retained=retained, digest=hashlib.sha256(data).hexdigest()), f)
+    created = False
     try:
-        write(override, data)
-        if override.read_bytes() != data or status.read_text().strip() != "disconnected":
-            raise RuntimeError("L'EDID n'est pas confirmé ou la sortie a changé.")
-        write(status, b"on")
+        with finish_writes():
+            with STATE.open("x") as f:
+                json.dump(dict(port=port, name=name, retained=retained, digest=hashlib.sha256(data).hexdigest()), f)
+            created = True
+            write(override, data)
+            if override.read_bytes() != data or status.read_text().strip() != "disconnected":
+                raise RuntimeError("L'EDID n'est pas confirmé ou la sortie a changé.")
+            write(status, b"on")
         if force.read_text().strip() != "on":
             raise RuntimeError("Forçage HDMI refusé.")
         for _ in range(6):
@@ -232,14 +354,18 @@ def apply(root, port, data):
         time.sleep(6)  # let the Batocera hotplug handler and ES settle
         inspect_screen(name)
     except BaseException:
-        undo(root)
+        if created:
+            undo(root)
         raise
-    print("Test HDMI actif jusqu'au redémarrage.")
+    print("Sortie HDMI active en 1080p60.")
 
 
 def main(args):
-    if os.geteuid() or not (args == ["off"] or (len(args) in (1, 2) and args[0] == "test")):
-        sys.exit("En root : python3 -I hdmi_test.py test [dossier] | off")
+    if os.geteuid() or not (args in (["off"], ["save"], ["restore"], ["disable"])
+                           or (len(args) in (1, 2) and args[0] == "test")):
+        sys.exit("En root : python3 -I hdmi_test.py test [dossier] | off | save | restore | disable")
+    if args in (["save"], ["restore"]) and os.environ.get("DISPLAY", ":0") not in (":0", ":0.0"):
+        raise RuntimeError("Profil HDMI réservé à l'écran Xorg :0.")
     os.environ.update(DISPLAY=":0", LC_ALL="C")
     os.umask(0o077)
     WORK.mkdir(mode=0o700, exist_ok=True)
@@ -247,8 +373,10 @@ def main(args):
         raise RuntimeError("Dossier de test non sécurisé.")
     with (WORK / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if sp.run(["pgrep", "-f", r"(^|/)emulatorlauncher( |$)"], stdout=sp.DEVNULL).returncode == 0:
-            raise RuntimeError("Quitte le jeu avant de modifier l'affichage.")
+        if args == ["disable"] and not STATE.exists():
+            return disable()
+        if sp.run(["pgrep", "-f", r"(^|/)emulatorlauncher( |$)"], stdout=sp.DEVNULL).returncode != 1:
+            raise RuntimeError("Reviens au menu EmulationStation avant de modifier l'affichage.")
         if args == ["off"]:
             if STATE.exists():
                 with debugfs() as root:
@@ -256,11 +384,18 @@ def main(args):
             else:
                 print("Aucun test actif.")
             return
+        if (os.environ.get("XDG_SESSION_TYPE") == "wayland" or os.environ.get("WAYLAND_DISPLAY")
+                or sp.run(["pgrep", "-x", "Xorg|X"], stdout=sp.DEVNULL).returncode
+                or sp.run(["pgrep", "-x", "labwc"], stdout=sp.DEVNULL).returncode != 1):
+            raise RuntimeError("Session Xorg native requise.")
+        if args == ["save"]:
+            return save()
+        if args == ["restore"]:
+            return restore()
+        if args == ["disable"]:
+            return disable()
         if STATE.exists():
             raise RuntimeError(f"Test déjà actif. Pour annuler, lance python3 -I {HELPER} off")
-        if (sp.run(["pgrep", "-x", "Xorg|X"], stdout=sp.DEVNULL).returncode
-                or not sp.run(["pgrep", "-x", "labwc"], stdout=sp.DEVNULL).returncode):
-            raise RuntimeError("Session Xorg native requise.")
         port, data = read_capture(args[1]) if len(args) == 2 else capture()
         HELPER.write_bytes(Path(__file__).read_bytes())
         print(f"Annulation depuis ES : python3 -I {HELPER} off", flush=True)
@@ -273,5 +408,5 @@ if __name__ == "__main__":
         signal.signal(sig, signal.default_int_handler)
     try:
         main(sys.argv[1:])
-    except (OSError, RuntimeError, sp.SubprocessError, KeyboardInterrupt) as exc:
+    except (OSError, RuntimeError, sp.SubprocessError, KeyboardInterrupt, KeyError, TypeError, ValueError) as exc:
         sys.exit(f"Essai interrompu. {exc}")

@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess as sp
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -19,10 +20,13 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import assets
 
-VERSION = "4.1.4"
-FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh")
+VERSION = "4.1.5"
+HDMI_TOOL = "tools/hdmi_test.py"
+FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh", HDMI_TOOL)
 HOME = Path("/userdata/system")
 BASE = HOME / "sunshine-test"
+HDMI_PROFILE = BASE / "hdmi-profile.json"
+HDMI_STATE = Path("/run/sunshine-hdmi/active.json")
 SERVICE = HOME / "services/SUNSHINE"
 CURRENT, PREVIOUS = BASE / "current", BASE / "previous"
 RELEASES = BASE / "releases"
@@ -270,6 +274,88 @@ def x11_headless(env, report):
             print("Bureau Xorg vérifié en 1920x1080.")
     except (OSError, sp.SubprocessError) as exc:
         print(f"Redimensionnement Xorg indisponible ({exc}). Poursuite du démarrage.")
+
+
+def hdmi_active():
+    """Only claim the runtime override when it belongs to this saved profile."""
+    try:
+        digest = json.loads(HDMI_PROFILE.read_bytes())["digest"]
+        return (bool(re.fullmatch(r"[a-f0-9]{64}", digest))
+                and digest == json.loads(HDMI_STATE.read_bytes())["digest"])
+    except (OSError, TypeError, KeyError, ValueError):
+        return False
+
+
+def hdmi_call(action, env):
+    if action != "disable" and env.get("DISPLAY") not in (":0", ":0.0"):
+        raise RuntimeError("L'option HDMI est réservée à l'écran Xorg local :0.")
+    sp.run([sys.executable, "-IBu", SRC / HDMI_TOOL, action], env=env, check=True)
+
+
+def hdmi_status():
+    if HDMI_PROFILE.exists():
+        print("HDMI Xorg | Profil enregistré | " +
+              ("EDID appliqué" if hdmi_active() else "EDID non appliqué"))
+    else:
+        print("HDMI Xorg | Profil désactivé")
+
+
+def hdmi_configure(enable):
+    if not enable:
+        if HDMI_PROFILE.exists():
+            env = environment("x11")
+            if HDMI_STATE.exists():
+                if detect_backend() != "x11":
+                    raise RuntimeError("Réessaie la désactivation depuis Xorg ou après un redémarrage.")
+                env, _ = x11_session(env)
+            hdmi_call("disable", env)
+        hdmi_status()
+        return
+    if backend(CURRENT) != "x11" or detect_backend() != "x11":
+        raise RuntimeError("L'option HDMI nécessite le service Xorg natif.")
+    env, _ = x11_session(environment("x11"))
+    if not HDMI_PROFILE.exists():
+        hdmi_call("save", env)
+    if not hdmi_active():
+        hdmi_call("restore", env)
+    hdmi_status()
+
+
+def hdmi_watch(parent):
+    # One short-lived observer per Sunshine process, only if a real HDMI
+    # screen was present at startup. No polling of xrandr or repeated modesets.
+    while os.getppid() == parent and HDMI_PROFILE.is_file() and not HDMI_STATE.exists():
+        ports = list(Path("/sys/class/drm").glob("card*-HDMI-A-*/status"))
+        if len(ports) != 1:
+            return
+        if ports[0].read_text().strip() == "disconnected":
+            time.sleep(6)  # let Batocera finish its hotplug handler
+            if os.getppid() != parent or not HDMI_PROFILE.is_file() or HDMI_STATE.exists():
+                return
+            if ports[0].read_text().strip() == "disconnected" and not game_running():
+                hdmi_call("restore", os.environ)
+                return
+        time.sleep(3)
+
+
+def game_running():
+    return sp.run(["pgrep", "-f", r"(^|/)emulatorlauncher( |$)"],
+                  stdout=sp.DEVNULL).returncode == 0
+
+
+def hdmi_start(env, report):
+    if (not HDMI_PROFILE.is_file() or HDMI_STATE.exists()
+            or env.get("DISPLAY") not in (":0", ":0.0")):
+        return
+    try:
+        if re.search(r"^HDMI-(?:A-)?\d+ connected\b", report, re.M) or game_running():
+            print("HDMI Xorg en attente de déconnexion et du retour au menu.")
+            sp.Popen([sys.executable, "-IBu", SRC / "manager.py", "_hdmi-watch", str(os.getpid())],
+                     env=env, stdin=sp.DEVNULL)
+        else:
+            hdmi_call("restore", env)
+    except (OSError, RuntimeError, sp.SubprocessError) as exc:
+        print(f"Restauration HDMI indisponible ({exc}). Démarrage de Sunshine maintenu.")
 
 
 # S12populateshare runs before S31emulationstation starts Xorg. The regular
@@ -520,12 +606,34 @@ def metadata(folder):
     return json.loads((folder / "version.json").read_bytes()) if folder else {}
 
 
+def include_hdmi_tool():
+    # Older installers extract a fixed set of six files. Read the new helper
+    # from that same archive so updates never mix revisions or need a second fetch.
+    helper = SRC / HDMI_TOOL
+    if not helper.is_file():
+        try:
+            with tarfile.open(SRC / "main.tar.gz", "r:gz") as archive:
+                member = archive.getmember("batocera-sunshine-main/" + HDMI_TOOL)
+                if not member.isfile() or not 0 < member.size <= 262144:
+                    raise ValueError("Module HDMI invalide.")
+                helper.parent.mkdir(exist_ok=True)
+                with archive.extractfile(member) as source, helper.open("xb") as target:
+                    shutil.copyfileobj(source, target)
+        except (tarfile.TarError, EOFError, KeyError) as exc:
+            raise RuntimeError("Module HDMI manquant dans la mise à jour.") from exc
+    try:
+        compile(helper.read_bytes(), str(helper), "exec")
+    except SyntaxError as exc:
+        raise ValueError(f"Module HDMI invalide ({exc}).") from exc
+
+
 def prepare(tmp, old, local, mode, env, check=False):
     """Build a complete candidate on the same filesystem without touching the service."""
     previous = metadata(old)
     libraries = previous.pop("libraries", {})
     if previous and version(previous["integration"]) > version(VERSION):
         raise ValueError("Révision de l'intégration plus ancienne que celle installée.")
+    include_hdmi_tool()
     if local:
         source = Path(local).resolve(strict=True)
         remote = {"tag": "local", "sha256": assets.sha(source)}
@@ -559,6 +667,7 @@ def prepare(tmp, old, local, mode, env, check=False):
         print("Déjà à jour.")
         return
     for name in FILES:
+        (new / name).parent.mkdir(exist_ok=True)
         shutil.copyfile(SRC / name, new / name)
         if name.endswith(".sh") or name == "SUNSHINE":
             sp.run(["bash", "-n", new / name], check=True)
@@ -777,11 +886,13 @@ def activate(tmp, candidate, old, action, no_auto):
             shutil.rmtree(prior, ignore_errors=True)
 
 
-def deploy(action, local=None, no_auto=False, xorg_60=False):
+def deploy(action, local=None, no_auto=False, xorg_60=False, xorg_hdmi=False):
     background = action == "_auto-update"
     if background and OFF.exists():
         return
     mode, env = preflight(background)
+    if xorg_hdmi and (mode != "x11" or env.get("DISPLAY") not in (":0", ":0.0")):
+        raise RuntimeError("L'option --xorg-hdmi nécessite Xorg natif sur :0.")
     if xorg_60:
         check_xorg_60()
         postshare_change(True)  # reject incompatible boot scripts before replacing a working service
@@ -803,12 +914,16 @@ def deploy(action, local=None, no_auto=False, xorg_60=False):
                 activate(Path(work), candidate, old, action, no_auto)
                 if xorg_60:
                     configure_xorg_60(True)
+                if xorg_hdmi:
+                    hdmi_configure(True)
 
 
 def rollback():
     if not PREVIOUS.is_dir():
         raise RuntimeError("Aucune version précédente gérée.")
     old, target = CURRENT.resolve(), PREVIOUS.resolve()
+    if HDMI_PROFILE.exists() and not (target / HDMI_TOOL).is_file():
+        hdmi_configure(False)
     if version(metadata(target)["integration"]) < (4, 1, 4) and xorg_60_installed():
         configure_xorg_60(False)
     active = running()
@@ -886,9 +1001,10 @@ def main():
         parser = argparse.ArgumentParser()
         parser.add_argument("--no-auto", action="store_true")
         parser.add_argument("--xorg-60", action="store_true")
+        parser.add_argument("--xorg-hdmi", action="store_true")
         parser.add_argument("appimage", nargs="?")
         opts = parser.parse_args(args)
-        deploy(cmd, opts.appimage, opts.no_auto, opts.xorg_60)
+        deploy(cmd, opts.appimage, opts.no_auto, opts.xorg_60, opts.xorg_hdmi)
         print(f"État et adresses après démarrage : {SERVICE} status")
     elif cmd in ("update", "check"):
         os.execlp("bash", "bash", SRC / "install.sh", "--" + cmd)
@@ -898,13 +1014,17 @@ def main():
         boot()
     elif cmd == "_serve":
         serve()
+    elif cmd == "_hdmi-watch" and len(args) == 1 and args[0].isdecimal():
+        hdmi_watch(int(args[0]))
     elif cmd == "_launch":
         ensure_devices()
         mode = backend(SRC)
         env = environment(mode)
         if mode == "x11":
             env, report = x11_session(env, wait=True)
-            x11_headless(env, report)
+            hdmi_start(env, report)
+            if not hdmi_active():
+                x11_headless(env, report)
         else:
             env["PATH"] += os.pathsep + str(SRC / "bin")
         os.execvpe("bash", ["bash", SRC / "worker.sh", mode], library_env(SRC, env))
@@ -917,6 +1037,9 @@ def main():
     elif cmd == "auto" and args in (["on"], ["off"]):
         with lock("service.lock"):
             auto(args == ["on"])
+    elif cmd == "hdmi" and args in (["on"], ["off"]):
+        with lock("update.lock"), lock("service.lock"):
+            hdmi_configure(args == ["on"])
     elif cmd == "xorg-60" and args in (["on"], ["off"]):
         with lock("update.lock"), lock("service.lock"):
             if args == ["on"]:
@@ -931,6 +1054,7 @@ def main():
               f"Auto {'off' if OFF.exists() else 'on'} | Capture {backend(CURRENT)} | PID {pid or 'inactif'}")
         if backend(CURRENT) == "x11":
             xorg_60_status()
+            hdmi_status()
         if pid and WEB.is_file():
             for url in WEB.read_text().splitlines():
                 print(f"Appairage Moonlight : {url}/pin")
@@ -943,6 +1067,8 @@ def main():
             rollback()
     elif cmd == "uninstall":
         with lock("update.lock"), lock("service.lock"):
+            if HDMI_PROFILE.exists():
+                hdmi_configure(False)
             if xorg_60_installed():
                 configure_xorg_60(False)
             stop()
@@ -951,7 +1077,7 @@ def main():
             print("Service supprimé. Configuration, appairages et versions conservés.")
     else:
         sys.exit(f"Usage : {SERVICE} start|stop|restart|status|check|update|auto on|auto off|"
-                 "xorg-60 on|xorg-60 off|repair-batocera|rollback|uninstall")
+                 "hdmi on|hdmi off|xorg-60 on|xorg-60 off|repair-batocera|rollback|uninstall")
 
 
 if __name__ == "__main__":

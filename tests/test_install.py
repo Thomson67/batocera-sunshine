@@ -62,7 +62,9 @@ cp "$FIXTURE/$f" "$2"''')
             '<keybind key="C-A-F11"><action name="VirtualOutputAdd" output_name="SUNSHINE"/></keybind>'
             '<keybind key="C-A-F12"><action name="VirtualOutputRemove" output_name="SUNSHINE"/></keybind>'
             '</keyboard></labwc_config>')
-        for name in ("manager.py", "install.sh", "assets.py", "worker.sh", "sunshine.conf.example", "SUNSHINE"):
+        (self.src / "tools").mkdir()
+        for name in ("manager.py", "install.sh", "assets.py", "worker.sh", "sunshine.conf.example", "SUNSHINE",
+                     "tools/hdmi_test.py"):
             script = (ROOT / name).read_text().replace("/userdata/system", str(self.home))
             script = script.replace('"/run', f'"{self.root}/run').replace('"/dev', f'"{self.root}/dev')
             script = script.replace("/usr/lib64/dri", str(self.root / "dev/dri"))

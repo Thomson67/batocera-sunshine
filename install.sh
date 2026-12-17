@@ -4,8 +4,10 @@ set -euo pipefail
 
 case ${1:-} in
   -h|--help)
-    echo "Usage: bash install.sh [--local] [--no-auto] [--xorg-60] [/chemin/vers/Sunshine.AppImage]"
+    echo "Usage: bash install.sh [--local|--test-xorg] [--no-auto] [--xorg-60] [--xorg-hdmi] [/chemin/vers/Sunshine.AppImage]"
     echo "--local en premier pour installer les scripts depuis une copie du dépôt."
+    echo "--test-xorg en premier pour installer la branche test/xorg-games une seule fois."
+    echo "--xorg-hdmi enregistre l’EDID du test actif ou de ton écran AMD Xorg pour les prochains démarrages."
     echo "--xorg-60 ajoute -fakescreenfps 60 au démarrage de Xorg via /boot/postshare.sh."
     echo "Redémarrage de Batocera nécessaire pour appliquer cette option."
     exit 0 ;;
@@ -19,7 +21,7 @@ if [[ ${1:-} == --local ]]; then
   exec python3 -IBu "$(dirname "$0")/manager.py" install "$@"
 fi
 
-# Always use one HTTPS snapshot of main. Do not mix individual CDN revisions,
+# Use one HTTPS snapshot per installation. Do not mix individual CDN revisions,
 # follow archive links, extract arbitrary paths or run a partially received file.
 exec python3 -IBu - "$@" <<'PY'
 from pathlib import Path
@@ -29,9 +31,14 @@ import sys
 import tarfile
 import tempfile
 
-url = "https://codeload.github.com/Thomson67/batocera-sunshine/tar.gz/refs/heads/main"
-files = ("manager.py", "assets.py", "worker.sh", "SUNSHINE", "sunshine.conf.example", "install.sh")
+files = ("manager.py", "assets.py", "worker.sh", "SUNSHINE", "sunshine.conf.example", "install.sh",
+         "tools/hdmi_test.py")
 args = sys.argv[1:]
+ref = "main"
+if args[:1] == ["--test-xorg"]:
+    ref = "test/xorg-games"
+    args.pop(0)
+url = "https://codeload.github.com/Thomson67/batocera-sunshine/tar.gz/refs/heads/" + ref
 action = "install"
 if args and args[0] in ("--update", "--auto-update", "--check"):
     action = "_" + args.pop(0)[2:]
@@ -45,9 +52,15 @@ try:
                         "-o", str(archive), url], check=True)
         with tarfile.open(archive, "r:gz") as package:
             for name in files:
-                item = package.getmember("batocera-sunshine-main/" + name)
+                member = "batocera-sunshine-" + ref.replace("/", "-") + "/" + name
+                if (action != "install" and name == "tools/hdmi_test.py"
+                        and member not in package.getnames()):
+                    # The older manager in a stable snapshot rejects a downgrade itself.
+                    continue
+                item = package.getmember(member)
                 if not item.isfile() or not 0 < item.size <= 262144:
                     raise ValueError(f"Fichier invalide dans le dépôt : {name}")
+                (root / name).parent.mkdir(exist_ok=True)
                 with package.extractfile(item) as src, (root / name).open("xb") as dst:
                     shutil.copyfileobj(src, dst)
         sys.exit(subprocess.call([sys.executable, "-IBu", root / "manager.py", action, *args]))
