@@ -1,6 +1,7 @@
 sunshine_state.json
 sunshine.conf
 sunshine-x11.conf
+sunshine*.conf.port
 apps.json
 app-backups/
 boot-backups/

@@ -34,6 +34,9 @@ class InstallTest(unittest.TestCase):
         for file in ("dev/uinput", "dev/uhid", "dev/fuse", "dev/dri/renderD128", "dev/dri/radeonsi_drv_video.so"):
             (self.root / file).touch()
         (self.root / "run/wayland-0").touch()
+        self.sysctl = self.root / "ipv4"
+        self.sysctl.mkdir()
+        (self.sysctl / "ip_local_port_range").write_text("32768 60999\n")
         self.env = dict(os.environ, PATH=f"{self.root}/bin:{os.environ['PATH']}",
                         FIXTURE=str(self.root), TMPDIR=str(self.root))
         self.command("curl", r'''
@@ -65,10 +68,11 @@ cp "$FIXTURE/$f" "$2"''')
         (self.src / "tools").mkdir()
         for name in ("manager.py", "install.sh", "assets.py", "worker.sh", "sunshine.conf.example", "SUNSHINE",
                      "tools/headless_x11.py", "tools/drm_outputs.py", "tools/fallback_edid.py", "tools/local_pads.py",
-                     "tools/x11_screenshot.py"):
+                     "tools/x11_screenshot.py", "tools/ports.py"):
             script = (ROOT / name).read_text().replace("/userdata/system", str(self.home))
             script = script.replace('"/run', f'"{self.root}/run').replace('"/dev', f'"{self.root}/dev')
             script = script.replace("/usr/lib64/dri", str(self.root / "dev/dri"))
+            script = script.replace("/proc/sys/net/ipv4", str(self.sysctl))
             script = script.replace("/sys/", str(self.root / "sys") + "/")
             script = script.replace("/var/lib/.Xauthority", str(self.root / "Xauthority"))
             script = script.replace("/usr/bin/batocera-screenshot", str(self.root / "bin/batocera-screenshot"))

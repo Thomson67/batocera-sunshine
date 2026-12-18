@@ -2,6 +2,7 @@
 """Batocera Sunshine. Versioned code and binaries, shared config and credentials."""
 import argparse
 import contextlib
+import errno
 import fcntl
 import ipaddress
 import json
@@ -20,15 +21,16 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import assets
 
-VERSION = "4.4.1"
+VERSION = "4.5.0"
 X11_TOOL = "tools/headless_x11.py"
 DISPLAY_TOOLS = (X11_TOOL, "tools/drm_outputs.py", "tools/fallback_edid.py")
-TOOLS = (*DISPLAY_TOOLS, "tools/local_pads.py", "tools/x11_screenshot.py")
+TOOLS = (*DISPLAY_TOOLS, "tools/local_pads.py", "tools/x11_screenshot.py", "tools/ports.py")
 FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh", *TOOLS)
 HOME = Path("/userdata/system")
 BASE = HOME / "sunshine"
 LEGACY = HOME / "sunshine-test"
 RUNTIME = Path("/run/batocera-sunshine")
+PORT_STATUS = RUNTIME / "ports"
 OUTPUT = Path(os.devnull)
 LOCAL_PADS = BASE / "pads-local.on"
 HDMI_PROFILE = BASE / "hdmi-profile.json"
@@ -98,12 +100,40 @@ def sunshine_settings(config):
     return values
 
 
-def web_origins(config, wait=False):
+def select_ports(config, launch=False):
+    # Older installers extract the helper from the downloaded archive in prepare().
+    sys.path.insert(0, str(SRC / "tools"))
+    import ports
+
+    cache = config.with_name(config.name + ".port")
+    settings = sunshine_settings(config)
+    for attempt in range(4):
+        try:
+            selected = ports.select(settings, cache)
+            break
+        except OSError as exc:
+            if exc.errno != errno.EADDRNOTAVAIL or attempt == 3:
+                raise
+            # A static bind_address can be waiting for DHCP during early boot.
+            if not launch:
+                print("Adresse Sunshine en attente. Vérification des ports au lancement.")
+                return
+            time.sleep(1)
+    print(selected.summary())
+    if launch and selected.conflict and "port" not in settings:
+        try:
+            ports.remember(cache, selected.base)
+        except OSError as exc:
+            print(f"Impossible de mémoriser le port ({exc}).")
+    return selected
+
+
+def web_origins(config, wait=False, effective_port=None):
     """Return local UI URLs and the merged, single AppImage option if needed."""
     if LAN_OFF.exists():
         return [], None
     values = sunshine_settings(config)
-    port = values.get("port", "47989")
+    port = str(effective_port) if effective_port is not None else values.get("port", "47989")
     if (values.get("origin_web_ui_allowed", "lan") == "pc"
             or not re.fullmatch(r"[0-9]{1,5}", port) or not 1029 <= int(port) <= 65514):
         return [], None
@@ -186,7 +216,15 @@ def serve():
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         print(f"Vignette BATOCERA conservée ({exc}).")
     try:
-        urls, option = web_origins(config, wait=True)
+        selected = select_ports(config, launch=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        PORT_STATUS.write_text(f"Erreur de sélection des ports · {exc}\n")
+        raise
+    PORT_STATUS.write_text(selected.summary() + "\n")
+    if selected.override:
+        argv.append(f"port={selected.base}")
+    try:
+        urls, option = web_origins(config, wait=True, effective_port=selected.base)
         if option:
             argv.append(option)
         if urls:
@@ -881,6 +919,7 @@ def start():
     if not config.is_file() or not (CURRENT / APP).is_file():
         raise RuntimeError("Installation incomplète. Relance install.sh.")
     WEB.unlink(missing_ok=True)
+    PORT_STATUS.unlink(missing_ok=True)
     with OUTPUT.open("ab") as output:
         proc = sp.Popen([sys.executable, "-IBu", CURRENT / "manager.py", "_boot"],
                         stdout=output, stderr=sp.STDOUT, stdin=sp.DEVNULL,
@@ -905,6 +944,7 @@ def stop():
             raise RuntimeError("Sunshine ne s'est pas arrêté dans le délai prévu.")
     screenshot_session()
     PID.unlink(missing_ok=True)
+    PORT_STATUS.unlink(missing_ok=True)
     if screenshot_session(status=True):
         raise RuntimeError("Impossible de libérer la capture Xorg. Réessaie après la capture en cours.")
 
@@ -1169,6 +1209,10 @@ def activate(tmp, candidate, root, old, prior, action, no_auto, hook, migrating)
                            b"min_log_level = warning\nsystem_tray = disabled\n"
                            if config == X11_CONF else (release / "sunshine.conf.example").read_bytes())
                 replace_file(tmp, undo, config, default, 0o600)
+            # The outgoing instance must have released its own sockets first.
+            # A no-op update leaves it running. _serve rechecks at every launch.
+            if not active or candidate or migrating:
+                select_ports(config)
             if candidate or migrating:
                 switch(undo, PREVIOUS, old if candidate else prior)
                 switch(undo, CURRENT, release)
@@ -1395,6 +1439,10 @@ def main():
         pid = running()
         print(f"Service {info['integration']} | Sunshine {info['tag']} | "
               f"Auto {'off' if OFF.exists() else 'on'} | Capture {backend(CURRENT)} | PID {pid or 'inactif'}")
+        with contextlib.suppress(FileNotFoundError):
+            ports = PORT_STATUS.read_text().strip()
+            if pid or ports.startswith("Erreur"):
+                print(ports)
         if backend(CURRENT) == "x11":
             xorg_60_status()
             hdmi_status()
@@ -1403,7 +1451,10 @@ def main():
         if LOCAL_PADS.is_file():
             pads_command("status")
         if pid and WEB.is_file():
-            for url in WEB.read_text().splitlines():
+            for index, url in enumerate(WEB.read_text().splitlines()):
+                host, _, web_port = url.removeprefix("https://").rpartition(":")
+                if index == 0 and web_port.isdecimal() and web_port != "47990":
+                    print(f"Ajouter un PC dans Moonlight · {host}:{int(web_port) - 1}")
                 print(f"Appairage Moonlight : {url}/pin")
     elif cmd == "repair-batocera":
         with lock("update.lock"), lock("service.lock"):

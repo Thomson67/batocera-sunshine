@@ -1,4 +1,4 @@
-# Batocera Sunshine · 4.4.1
+# Batocera Sunshine · 4.5.0
 
 [English quick start](#english-quick-start)
 
@@ -22,9 +22,26 @@ La migration retire les anciens rapports reconnus et range les copies de lanceur
 
 1. Lance `/userdata/system/services/SUNSHINE status`. Si le service vient de démarrer, attends quelques secondes puis relance la commande pour obtenir les liens.
 2. Sur un réseau local de confiance, ouvre le lien HTTPS avec l’IP de Batocera sur le PC client. Le port par défaut est `47990`. Crée tes identifiants Sunshine à la première connexion.
-3. Sélectionne Batocera dans Moonlight ou ajoute son IP. Entre le PIN affiché par Moonlight dans Sunshine, puis ouvre **Desktop** ou **BATOCERA**. Sur PC, **Ctrl + Alt + Maj + X** bascule entre fenêtre et plein écran.
+3. Sélectionne Batocera dans Moonlight. Si le PC est absent, utilise **Ajouter un PC** avec son IP et le port Moonlight indiqués par `status`, par exemple `192.168.1.50:27989`. Entre le PIN affiché par Moonlight dans Sunshine, puis ouvre **Desktop** ou **BATOCERA**. Sur PC, **Ctrl + Alt + Maj + X** bascule entre fenêtre et plein écran.
 
 Le service autorise les origines HTTPS locales de Batocera au démarrage et conserve la protection CSRF. Après un changement d’IP ou de port, lance `batocera-services restart SUNSHINE`. Pour désactiver les ajouts automatiques, crée `/userdata/system/sunshine/lan-origins.off` puis redémarre le service.
+
+### Conflits de ports sous Xorg et Wayland
+
+L’installateur et le service vérifient les quatre ports TCP et les trois ports UDP de Sunshine. Le contrôle se répète à chaque démarrage du service, même si les mises à jour automatiques sont désactivées. Il inclut le port UDP de contrôle que Sunshine ouvre seulement à la connexion de Moonlight.
+
+| Port | Réglage par défaut | Premier choix de secours |
+| --- | --- | --- |
+| Ajouter un PC dans Moonlight | `47989` | `27989` |
+| Interface web HTTPS | `47990` | `27990` |
+| RTSP sur TCP | `48010` | `28010` |
+| Contrôle sur UDP | `47999` | `27999` |
+
+Si un autre service, par exemple NFS, utilise un port, Sunshine essaie un groupe libre en dehors des ports dynamiques et réservés de Linux. Consulte `/userdata/system/services/SUNSHINE status` pour connaître le choix effectif. Les appairages, les profils et les autres services sont conservés.
+
+- Sans réglage `port`, le service mémorise le port de secours dans `sunshine-x11.conf.port` ou `sunshine.conf.port`, à côté du profil. Pour revenir au port par défaut, retire ce fichier puis redémarre le service.
+- Si tu as fixé un `port` dans le profil, il reste prioritaire à chaque démarrage. En cas de conflit, le service utilise un autre port pour ce lancement uniquement.
+- Le contrôle libère immédiatement les ports testés. Si un autre programme occupe ensuite un port UDP avant la connexion, relance `batocera-services restart SUNSHINE` pour refaire la sélection. Si tous les groupes sont indisponibles, choisis un autre port de base dans le profil.
 
 ### Donner la priorité aux manettes locales
 
@@ -101,6 +118,8 @@ On **Batocera 43/44 x86_64**, wait for the Xorg or Wayland/labwc session to star
 1. Run `/userdata/system/services/SUNSHINE status`. Open the local HTTPS link on a trusted network, create your Sunshine credentials, then enter the PIN from Moonlight. Open **Desktop** or **BATOCERA**. Press **Ctrl + Alt + Shift + X** to toggle fullscreen on PC.
 2. For local USB and Bluetooth gamepad priority, run `/userdata/system/services/SUNSHINE pads on`. Supported Sunshine UHID controllers return when the last local pad disconnects. Use `pads status` to check detection or `pads off` for mixed play. Select your gamepads before opening a game.
 3. With the monitor off, labwc creates a virtual 1080p60 output. Xorg tries an EDID override on compatible HDMI or DisplayPort connectors. Some games require an active output. Use `hdmi off` to release the simulated output and erase the saved profile. Use `hdmi on` to re-enable it.
+
+On Xorg and Wayland, the installer and each service start check all four TCP and three UDP ports. If another service occupies one of them, Sunshine tries a free set outside Linux’s dynamic and reserved ranges. Run `/userdata/system/services/SUNSHINE status` for the actual Moonlight address and web links. For example, enter `192.168.1.50:27989` in **Add PC** and open the web UI on port `27990`. The service remembers the fallback next to each profile in a `.conf.port` file. An explicit `port` setting takes priority at each start. If a port is taken later, restart the service to check again.
 
 If EmulationStation drops to one frame per second on Xorg with no active output, run `/userdata/system/services/SUNSHINE xorg-60 on`. This backs up any existing `/boot/postshare.sh` and adds a startup block for `-fakescreenfps 60`. Use `xorg-60 off` to remove it. Reboot after either change.
 
