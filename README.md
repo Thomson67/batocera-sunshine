@@ -1,4 +1,4 @@
-# Batocera Sunshine · 4.5.0
+# Batocera Sunshine · 4.5.1
 
 [English quick start](#english-quick-start)
 
@@ -22,9 +22,17 @@ La migration retire les anciens rapports reconnus et range les copies de lanceur
 
 1. Lance `/userdata/system/services/SUNSHINE status`. Si le service vient de démarrer, attends quelques secondes puis relance la commande pour obtenir les liens.
 2. Sur un réseau local de confiance, ouvre le lien HTTPS avec l’IP de Batocera sur le PC client. Le port par défaut est `47990`. Crée tes identifiants Sunshine à la première connexion.
-3. Sélectionne Batocera dans Moonlight. Si le PC est absent, utilise **Ajouter un PC** avec son IP et le port Moonlight indiqués par `status`, par exemple `192.168.1.50:27989`. Entre le PIN affiché par Moonlight dans Sunshine, puis ouvre **Desktop** ou **BATOCERA**. Sur PC, **Ctrl + Alt + Maj + X** bascule entre fenêtre et plein écran.
+3. Ouvre Moonlight et attends quelques secondes que Batocera apparaisse. Sélectionne le PC puis entre le PIN affiché par Moonlight dans Sunshine. Ouvre **Desktop** ou **BATOCERA**. Sur PC, **Ctrl + Alt + Maj + X** bascule entre fenêtre et plein écran.
 
-Le service autorise les origines HTTPS locales de Batocera au démarrage et conserve la protection CSRF. Après un changement d’IP ou de port, lance `batocera-services restart SUNSHINE`. Pour désactiver les ajouts automatiques, crée `/userdata/system/sunshine/lan-origins.off` puis redémarre le service.
+Le service autorise les origines HTTPS locales de Batocera au démarrage et conserve la protection CSRF. Après un changement d’IP ou de port, lance `batocera-services restart SUNSHINE` pour actualiser les liens et les origines de l’interface web. Pour désactiver les ajouts automatiques, crée `/userdata/system/sunshine/lan-origins.off` puis redémarre le service.
+
+### Détection automatique dans Moonlight
+
+Sous Xorg et Wayland, Sunshine annonce son port actuel via mDNS, y compris un port personnalisé ou choisi après un conflit. Sur un PC doté d’une seule IPv4 privée admissible, le service publie aussi cette adresse via Avahi pour les clients qui reçoivent les annonces en IPv6. Il suit les changements d’adresse et retire son annonce à l’arrêt de Sunshine.
+
+Le complément utilise `ip`, `avahi-browse` et `avahi-publish` sans modifier la configuration système. L’annonce s’applique aux interfaces autorisées par Avahi. En présence de plusieurs IPv4 locales admissibles, d’une adresse d’écoute incompatible ou d’un outil manquant, Sunshine conserve sa découverte native. Pour désactiver le complément, crée `/userdata/system/sunshine/mdns.off` puis redémarre le service. Supprime ce fichier et redémarre le service pour le réactiver.
+
+La détection nécessite que le réseau laisse passer le multicast mDNS entre les deux appareils. Si ton PC reste absent, utilise **Ajouter un PC** avec l’IP et le port Moonlight indiqués par `status`, par exemple `192.168.1.50:27989`.
 
 ### Conflits de ports sous Xorg et Wayland
 
@@ -119,7 +127,9 @@ On **Batocera 43/44 x86_64**, wait for the Xorg or Wayland/labwc session to star
 2. For local USB and Bluetooth gamepad priority, run `/userdata/system/services/SUNSHINE pads on`. Supported Sunshine UHID controllers return when the last local pad disconnects. Use `pads status` to check detection or `pads off` for mixed play. Select your gamepads before opening a game.
 3. With the monitor off, labwc creates a virtual 1080p60 output. Xorg tries an EDID override on compatible HDMI or DisplayPort connectors. Some games require an active output. Use `hdmi off` to release the simulated output and erase the saved profile. Use `hdmi on` to re-enable it.
 
-On Xorg and Wayland, the installer and each service start check all four TCP and three UDP ports. If another service occupies one of them, Sunshine tries a free set outside Linux’s dynamic and reserved ranges. Run `/userdata/system/services/SUNSHINE status` for the actual Moonlight address and web links. For example, enter `192.168.1.50:27989` in **Add PC** and open the web UI on port `27990`. The service remembers the fallback next to each profile in a `.conf.port` file. An explicit `port` setting takes priority at each start. If a port is taken later, restart the service to check again.
+On Xorg and Wayland, the installer and each service start check all four TCP and three UDP ports. If another service occupies one of them, Sunshine tries a free set outside Linux’s dynamic and reserved ranges. Run `/userdata/system/services/SUNSHINE status` for the actual Moonlight address and web links. The service remembers the fallback next to each profile in a `.conf.port` file. An explicit `port` setting takes priority at each start. If a port is taken later, restart the service to check again.
+
+Moonlight can discover the current port automatically. When there is one eligible private LAN IPv4 address, the service uses `ip`, `avahi-browse` and `avahi-publish` to advertise that address to IPv6 mDNS listeners on Avahi-enabled interfaces. It follows DHCP changes. To keep only native discovery, create `/userdata/system/sunshine/mdns.off` and restart the service. If your network blocks mDNS, use **Add PC** with the address and port shown by `status`, for example `192.168.1.50:27989`.
 
 If EmulationStation drops to one frame per second on Xorg with no active output, run `/userdata/system/services/SUNSHINE xorg-60 on`. This backs up any existing `/boot/postshare.sh` and adds a startup block for `-fakescreenfps 60`. Use `xorg-60 off` to remove it. Reboot after either change.
 

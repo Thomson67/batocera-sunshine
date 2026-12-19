@@ -50,6 +50,8 @@ esac
 while [[ $1 != --output && $1 != -o ]]; do shift; done
 cp "$FIXTURE/$f" "$2"''')
         self.command("batocera-services", 'echo "$*" >> "$FIXTURE/services.log"')
+        # Never contact a developer's real Avahi daemon from these fixtures.
+        self.command("avahi-browse", "exit 1")
         self.command("ip", '''echo '2: eth0: <BROADCAST,UP,LOWER_UP> mtu 1500 state UP
     inet 192.168.10.42/24 brd 192.168.10.255 scope global dynamic eth0' ''')
         self.command("vainfo", 'echo "VAProfileH264High : VAEntrypointEncSlice"')
@@ -68,7 +70,7 @@ cp "$FIXTURE/$f" "$2"''')
         (self.src / "tools").mkdir()
         for name in ("manager.py", "install.sh", "assets.py", "worker.sh", "sunshine.conf.example", "SUNSHINE",
                      "tools/headless_x11.py", "tools/drm_outputs.py", "tools/fallback_edid.py", "tools/local_pads.py",
-                     "tools/x11_screenshot.py", "tools/ports.py"):
+                     "tools/x11_screenshot.py", "tools/ports.py", "tools/mdns.py"):
             script = (ROOT / name).read_text().replace("/userdata/system", str(self.home))
             script = script.replace('"/run', f'"{self.root}/run').replace('"/dev', f'"{self.root}/dev')
             script = script.replace("/usr/lib64/dri", str(self.root / "dev/dri"))

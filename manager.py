@@ -21,10 +21,10 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import assets
 
-VERSION = "4.5.0"
+VERSION = "4.5.1"
 X11_TOOL = "tools/headless_x11.py"
 DISPLAY_TOOLS = (X11_TOOL, "tools/drm_outputs.py", "tools/fallback_edid.py")
-TOOLS = (*DISPLAY_TOOLS, "tools/local_pads.py", "tools/x11_screenshot.py", "tools/ports.py")
+TOOLS = (*DISPLAY_TOOLS, "tools/local_pads.py", "tools/x11_screenshot.py", "tools/ports.py", "tools/mdns.py")
 FILES = ("assets.py", "manager.py", "install.sh", "SUNSHINE", "sunshine.conf.example", "worker.sh", *TOOLS)
 HOME = Path("/userdata/system")
 BASE = HOME / "sunshine"
@@ -45,6 +45,7 @@ X11_CONF = BASE / "sunshine-x11.conf"
 PID = Path("/run/batocera-sunshine.pid")
 WEB = Path("/run/batocera-sunshine.urls")
 LAN_OFF = BASE / "lan-origins.off"
+MDNS_OFF = BASE / "mdns.off"
 OFF, LAST = BASE / "auto.off", BASE / "last-check"
 APP = "sunshine.AppImage"
 VA_DIRS = ("/usr/lib64/dri", "/usr/lib/dri", "/usr/lib/va")
@@ -168,6 +169,17 @@ def web_origins(config, wait=False, effective_port=None):
     return local, "csrf_allowed_origins=" + ",".join(dict.fromkeys(manual + local))
 
 
+def start_discovery(port, bind):
+    """Keep local discovery optional, independent of the web UI and capture backend."""
+    if MDNS_OFF.exists() or not all(shutil.which(cmd) for cmd in ("ip", "avahi-browse", "avahi-publish")):
+        return
+    try:
+        sp.Popen([sys.executable, "-IBu", SRC / "manager.py", "_mdns", str(os.getpid()), str(port), bind],
+                 cwd=BASE, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    except OSError as exc:
+        print(f"Annonce IPv4 complémentaire indisponible ({exc}).")
+
+
 def start_pads(pid):
     if not pid or not LOCAL_PADS.is_file():
         return
@@ -234,10 +246,12 @@ def serve():
         print(f"Adresses locales indisponibles ({exc}).")
     # Sunshine rotates its own files. Keep them in RAM unless the owner
     # explicitly configured a log path. Never point a rotating log at a device.
-    if "log_path" not in sunshine_settings(config):
+    settings = sunshine_settings(config)
+    if "log_path" not in settings:
         argv.append(f"log_path={RUNTIME / 'sunshine.log'}")
     display = f"Xorg, DISPLAY={os.environ['DISPLAY']}" if config == X11_CONF else "Wayland"
     start_pads(os.getpid())
+    start_discovery(selected.base, settings.get("bind_address", "0.0.0.0"))
     print(f"Launching Sunshine ({display})")
     os.execv(SRC / APP, argv)
 
@@ -1395,6 +1409,11 @@ def main():
         boot()
     elif cmd == "_serve":
         serve()
+    elif cmd == "_mdns" and len(args) == 3:
+        sys.path.insert(0, str(SRC / "tools"))
+        import mdns
+        parent, port, bind = args
+        mdns.watch(int(parent), int(port), bind, lan_addresses)
     elif cmd == "_pads" and len(args) == 2:
         pads_command(cmd, *args)
     elif cmd == "pads" and args in (["on"], ["off"], ["status"]):
